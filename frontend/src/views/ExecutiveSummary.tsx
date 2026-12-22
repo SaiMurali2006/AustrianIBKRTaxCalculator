@@ -6,7 +6,8 @@ import { exportUrl, type CalcResult, type Check } from "../api/client";
 
 const FIELDS: [string, string, string][] = [
   ["994", "Substanzgewinne", "Gains on shares, ETFs and bonds · 27.5%"],
-  ["892", "Substanzverluste", "Losses on shares, ETFs and bonds, as a positive number"],
+  ["865", "Überschüsse 25%", "Currency gains on foreign cash · 25%"],
+  ["892", "Substanzverluste", "Losses on shares, ETFs, bonds and foreign cash, as a positive number"],
   ["863", "Dividenden, Zinsen aus Wertpapieren", "Gross, before foreign tax · 27.5%"],
   ["898", "Fondsausschüttungen", "ETF and fund distributions · 27.5%"],
   ["937", "Ausschüttungsgleiche Erträge", "Income your funds kept · 27.5%"],
@@ -15,6 +16,8 @@ const FIELDS: [string, string, string][] = [
   ["998", "Anrechenbare Quellensteuer", "Creditable foreign tax on 27.5% income"],
   ["901", "Anrechenbare Quellensteuer", "Creditable foreign tax on 25% income"],
 ];
+
+const amount = (v: number) => v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 function CheckItem({ check }: { check: Check }) {
   const Icon = check.severity === "info" ? IconInfo : IconWarn;
@@ -69,7 +72,7 @@ export function ExecutiveSummary({ result, includeFees }: { result: CalcResult; 
           pulseKey={result.total_due}
           sub={result.below_threshold ? "Within the EUR 22 exemption" : "After foreign tax credit"} />
         <StatCard label="At special rates" value={eur(result.tax_due)} pulseKey={result.tax_due}
-          sub="27.5% on securities, 25% on cash interest" />
+          sub="27.5% on securities, 25% on cash interest and currency gains" />
         <StatCard label="Options at your tariff" pulseKey={result.tariff_tax ?? -1}
           value={result.tariff_tax === null ? (unpriced ? "Not priced" : eur(0)) : eur(result.tariff_tax)}
           sub={unpriced ? `Enter your other income to price ${eur(result.tariff_income)}` : `On ${eur(Math.max(0, result.tariff_income))}`} />
@@ -146,7 +149,7 @@ export function ExecutiveSummary({ result, includeFees }: { result: CalcResult; 
               <td className="mono" rowSpan={2}>{eur(result.tax_due)}</td>
             </tr>
             <tr>
-              <td>25% · interest on cash</td>
+              <td>25% · interest on cash, currency gains</td>
               <td className="mono">{eur(result.taxable_25)}</td>
               <td className="mono">{eur(result.foreign_tax_credit_25)}</td>
             </tr>
@@ -166,10 +169,37 @@ export function ExecutiveSummary({ result, includeFees }: { result: CalcResult; 
           {result.wht_lost_to_offset > 0 && <Pill>Credit lost to losses: {eur(result.wht_lost_to_offset)}</Pill>}
         </div>
         <p className="subtitle" style={{ marginTop: 12 }}>
-          The three pots never offset each other (§27 Abs. 8 EStG). Losses first reduce income without foreign tax, so as
-          much of the foreign tax credit as possible survives.
+          Losses never reduce interest on cash or option income (§27 Abs. 8 EStG). They reduce 27.5% income without foreign
+          tax first, then currency gains, so as much of the foreign tax credit as possible survives.
         </p>
       </Disclosure>
+
+      {result.currency_accounts.length > 0 && (
+        <Disclosure title="Foreign cash">
+          <table className="kz-table">
+            <thead>
+              <tr><th>Currency</th><th>Start</th><th>End</th><th>End per broker</th><th>Average cost (EUR)</th><th>Gain</th><th>Loss</th></tr>
+            </thead>
+            <tbody>
+              {result.currency_accounts.map((a) => (
+                <tr key={a.currency}>
+                  <td><strong>{a.currency}</strong></td>
+                  <td className="mono">{amount(a.opening)}</td>
+                  <td className="mono">{amount(a.balance)}</td>
+                  <td className="mono">{a.broker_balance === null ? "—" : amount(a.broker_balance)}</td>
+                  <td className="mono">{a.balance > 0 ? a.avg_cost_eur.toFixed(4) : "—"}</td>
+                  <td className="mono">{eur(a.gain_eur)}</td>
+                  <td className="mono">{eur(Math.abs(a.loss_eur))}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <p className="subtitle" style={{ marginTop: 12 }}>
+            Converting foreign cash into euro, or paying for shares with it, is a taxable exchange (EStR Rz 6201 to 6201b).
+            Each booking is in the audit trail under category FX.
+          </p>
+        </Disclosure>
+      )}
     </div>
   );
 }

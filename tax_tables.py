@@ -42,6 +42,10 @@ DBA_DIVIDEND: dict[str, float] = {
 # withholding" lists Austria at 0%. DE — treaty reserves interest to the residence state (WKO).
 DBA_INTEREST: dict[str, float] = {"IE": 0.0, "DE": 0.0}
 
+# Currencies tied to the euro. Converting into one of these is a taxable exchange, a switch between
+# two floating currencies is not (EStR Rz 6201).
+EURO_PEGGED = {"DKK", "BGN"}
+
 
 def tariff_year(year: int | None) -> int:
     """Nearest year with a published tariff."""

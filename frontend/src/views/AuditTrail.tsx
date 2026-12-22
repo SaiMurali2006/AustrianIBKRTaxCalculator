@@ -70,7 +70,7 @@ export function AuditTrail({ result }: { result: CalcResult }) {
         />
         <Section
           title="Manual Queue"
-          caption="Trades the engine does not calculate: mutual funds, futures, bonds, warrants, certificates and currency trades. Handle them by hand; they are missing from every figure."
+          caption="Trades the engine does not calculate: mutual funds, futures, bonds, warrants and certificates. Handle them by hand; they are missing from every figure."
           columns={result.manual_columns}
           rows={result.manual_processing}
           emptyText="Every trade was calculated."

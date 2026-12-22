@@ -9,7 +9,14 @@ from pathlib import Path
 
 import pandas as pd
 
-from models import CASH_COLUMNS, OPEN_POSITION_COLUMNS, TRADE_COLUMNS, ParsedData
+from models import (
+    CASH_BALANCE_COLUMNS,
+    CASH_COLUMNS,
+    CASH_MOVEMENT_COLUMNS,
+    OPEN_POSITION_COLUMNS,
+    TRADE_COLUMNS,
+    ParsedData,
+)
 
 
 SAMPLE_XML = (Path(__file__).resolve().parent.parent / "sample_flex.xml").read_text(encoding="utf-8")
@@ -40,6 +47,9 @@ _LENDING = re.compile(r"\bsyep\b|stock yield enhancement|securities lending|stoc
 _PIL = re.compile(r"payment in lieu|\bpil\b", re.I)
 _BANK_INTEREST_TEXT = re.compile(r"credit int|debit int|broker int|deposit int|bank int|interest on cash", re.I)
 _WHT_COUNTRY = re.compile(r"-\s*([A-Z]{2})\s+TAX\b")
+_CURRENCY_PAIR = re.compile(r"^([A-Z]{3})\.([A-Z]{3})$")
+# `proceeds` is the contract value here, not cash that changes hands.
+_NOTIONAL_CATEGORIES = {"FUT", "CFD"}
 _OCC_OPTION = re.compile(r"^(\S+)\s+\d{6}([CP])(\d{8})$")
 
 
@@ -67,15 +77,24 @@ def parse(source: str | Path | bytes) -> ParsedData:
 
     # Non-securitised derivatives (OPT, FOP) → KZ 857 in the tax engine.
     # Securitised derivatives (WAR, IOPT — warrants, certificates) belong in KZ 995/896
-    # which we do not auto-calculate; they join FUND and every unknown category (FUT, BOND,
-    # CASH/FX, …) in the manual queue so nothing is silently excluded.
+    # which we do not auto-calculate; they join FUND and every unknown category (FUT, BOND, …)
+    # in the manual queue so nothing is silently excluded. Currency trades travel as cash movements.
     category = trades_df["assetCategory"]
+    conversion = category.eq("CASH") & trades_df["symbol"].str.fullmatch(_CURRENCY_PAIR.pattern)
     stocks = trades_df[category.eq("STK")]
     options = trades_df[category.isin(["OPT", "FOP"])]
-    funds = trades_df[~category.isin(["STK", "OPT", "FOP"])]
+    funds = trades_df[~category.isin(["STK", "OPT", "FOP"]) & ~conversion]
 
+    all_cash = cash_df
     prior, cash_df = _split_prior_year(cash_df, _statement_year(trades_df, cash_df))
     bucket = _classify_cash(cash_df)
+    _classify_cash(all_cash)
+    movements = [
+        *(m for a, t in zip(trade_attrs, trades) for m in _trade_movements(a, t)),
+        *(_cash_movement(c, c["date"] if i not in prior.index else c["reportDate"])
+          for i, c in zip(all_cash.index, all_cash.to_dict("records"))),
+        *(_corporate_movement(c) for c in corp_actions if c["proceeds"]),
+    ]
 
     accounts = {a.get("accountId") for a in trade_attrs + cash_attrs if a.get("accountId")}
     if len(accounts) > 1:
@@ -106,6 +125,10 @@ def parse(source: str | Path | bytes) -> ParsedData:
         all_cash=cash_df.reset_index(drop=True),
         corporate_actions=pd.DataFrame(corp_actions, columns=CORPORATE_ACTION_COLUMNS),
         open_positions=pd.DataFrame(positions, columns=OPEN_POSITION_COLUMNS),
+        cash_movements=pd.DataFrame(
+            [m for m in movements if {m["currency"], m["counterCurrency"]} - {"EUR", ""}], columns=CASH_MOVEMENT_COLUMNS,
+        ),
+        cash_balances=pd.DataFrame(_cash_balances(root), columns=CASH_BALANCE_COLUMNS),
         base_currency=base,
         fund_flag_available=stocks.empty or any("subCategory" in a for a in trade_attrs),
         notes=notes,
@@ -187,6 +210,77 @@ def _split_prior_year(cash: pd.DataFrame, year: str) -> tuple[pd.DataFrame, pd.D
         return cash.iloc[0:0].copy(), cash.copy()
     mask = cash["reportDate"].str[:4].eq(year) & cash["date"].str[:4].lt(year) & cash["date"].ne("")
     return cash[mask].copy(), cash[~mask].copy()
+
+
+# ── foreign cash ────────────────────────────────────────────────────────────
+
+def _movement(day: str, stamp: str, currency: str, amount: float, kind: str, **values: object) -> dict[str, object]:
+    return {
+        "date": day, "datetime": stamp, "currency": currency.upper(), "fxRateToBase": 0.0, "amount": amount,
+        "kind": kind, "counterCurrency": "", "counterAmount": 0.0, "payer": "", "symbol": "", **values,
+    }
+
+
+def _trade_movements(attrs: dict[str, str], trade: dict[str, object]) -> list[dict[str, object]]:
+    day, stamp, currency = str(trade["date"]), str(trade["datetime"]), str(trade["currency"])
+    symbol, category = str(trade["symbol"]), str(trade["assetCategory"])
+    quantity, price, proceeds = float(trade["quantity"]), float(trade["tradePrice"]), float(trade["proceeds"])
+    if proceeds == 0.0 and category in {"STK", "CASH"}:
+        proceeds = -quantity * price
+    commission = _num(attrs.get("ibCommission"))
+    commission_ccy = attrs.get("ibCommissionCurrency") or currency
+    known = {"fxRateToBase": trade["fxRateToBase"], "symbol": symbol}
+
+    rows: list[dict[str, object]] = []
+    pair = _CURRENCY_PAIR.match(symbol) if category == "CASH" else None
+    if pair:
+        legs = sorted([(quantity, pair.group(1)), (proceeds, pair.group(2))])
+        (sold, sold_ccy), (bought, bought_ccy) = legs
+        rows.append(_movement(day, stamp, sold_ccy, sold, "conversion",
+                              fxRateToBase=trade["fxRateToBase"] if sold_ccy == currency else 0.0,
+                              counterCurrency=bought_ccy, counterAmount=bought, symbol=symbol))
+    else:
+        amount = _num(attrs.get("taxes")) + (0.0 if category in _NOTIONAL_CATEGORIES else proceeds)
+        if commission_ccy == currency:
+            amount, commission = amount + commission, 0.0
+        rows.append(_movement(day, stamp, currency, amount, "trade", **known))
+    if commission:
+        rate = trade["fxRateToBase"] if commission_ccy == currency else 0.0
+        rows.append(_movement(day, stamp, commission_ccy, commission, "expense", fxRateToBase=rate, symbol=symbol))
+    return rows
+
+
+def _cash_movement(row: dict[str, object], day: str) -> dict[str, object]:
+    """Corrections dated last year moved the cash when they were booked, hence the separate `day`."""
+    type_ = str(row["type"]).lower()
+    kind = "transfer" if "deposit" in type_ and "withdraw" in type_ else "expense" if row["kind"] == "expense" else "income"
+    stamp = str(row["datetime"]) if day == row["date"] else day
+    return _movement(day, stamp, str(row["currency"]), float(row["amount"]), kind, fxRateToBase=row["fxRateToBase"],
+                     payer=str(row["isin"] or row["symbol"]), symbol=str(row["symbol"]))
+
+
+def _corporate_movement(action: dict[str, object]) -> dict[str, object]:
+    return _movement(str(action["date"]), str(action["datetime"]), str(action["currency"]), float(action["proceeds"]),
+                     "trade", symbol=str(action["symbol"]))
+
+
+def _cash_balances(root: ET.Element) -> list[dict[str, object]]:
+    """Opening and closing cash per currency. A daily breakdown repeats each currency: the first
+    row opens the period, the last one closes it."""
+    totals: dict[tuple[str, str], dict[str, object]] = {}
+    for node in root.findall(".//CashReportCurrency"):
+        currency = node.get("currency", "").upper()
+        if not re.fullmatch(r"[A-Z]{3}", currency) or node.get("startingCash") is None or node.get("endingCash") is None:
+            continue
+        day = _norm_datetime(node.get("fromDate", ""))[0]
+        row = totals.setdefault((node.get("accountId", ""), currency), {
+            "currency": currency, "starting": _num(node.get("startingCash")), "ending": 0.0, "fromDate": day,
+        })
+        row["ending"] = _num(node.get("endingCash"))
+    if not totals:
+        return []
+    summed = pd.DataFrame(list(totals.values())).groupby("currency", as_index=False)
+    return summed.agg({"starting": "sum", "ending": "sum", "fromDate": "min"}).to_dict("records")
 
 
 # ── node selection ──────────────────────────────────────────────────────────

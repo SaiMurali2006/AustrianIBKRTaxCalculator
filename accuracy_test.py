@@ -7,6 +7,7 @@ import random
 import sys
 import tempfile
 from datetime import date
+from fractions import Fraction
 from pathlib import Path
 
 from currency_provider import ECBRateProvider, FxRate
@@ -488,6 +489,179 @@ def test_planned_sale_equals_real_sale():
     planned = run(gain + held, more=mark, hypothetical_sales=[{"symbol": "H", "isin": "US2", "quantity": 10, "price_eur": 40}])
     near(planned.tax_due - base.tax_due, -165)
     assert "POSITION_MISMATCH" not in codes(base)
+
+
+# ── foreign cash ────────────────────────────────────────────────────────────
+
+def to_usd(day: str, eur: float, usd: float) -> str:
+    return trade("CASH", "EUR.USD", "", day, -eur, usd / eur, cur="USD")
+
+
+def to_eur(day: str, usd: float, eur: float) -> str:
+    return trade("CASH", "EUR.USD", "", day, eur, usd / eur, cur="USD")
+
+
+def cash_report(**balances: tuple[float, float]) -> str:
+    rows = "".join(f'<CashReportCurrency currency="{c}" fromDate="20250101" startingCash="{a}" endingCash="{b}"/>'
+                   for c, (a, b) in balances.items())
+    return f'<CashReport><CashReportCurrency currency="BASE_SUMMARY" startingCash="1" endingCash="1"/>{rows}</CashReport>'
+
+
+def test_currency_conversion_official_example():
+    # EStR Rz 6201 example 2: 7,000 dollars bought for 5,000 euro, converted back for 5,500.
+    r = run(to_usd("20250110", 5000, 7000) + to_eur("20250610", 7000, 5500), more=cash_report(USD=(0, 0)))
+    near(r.e1kv_fields["865"], 500); near(r.tax_due, 125)
+    assert len(r.manual_processing) == 0 and not {"FX_CASH_MISMATCH", "FX_LOAN", "MANUAL_ROWS"} & codes(r)
+
+
+def test_currency_spent_on_shares_official_example():
+    # EStR Rz 6201b example 4: the dollars are worth 5,500 when spent, the sale brings 6,500.
+    fx = FixedFx({("USD", "20250310"): 5500 / 7000, ("USD", "20250610"): 6500 / 7500})
+    r = run(to_usd("20250110", 5000, 7000) + trade("STK", "B", "US1", "20250310", 100, 70, "O", cur="USD")
+            + trade("STK", "B", "US1", "20250610", -100, 75, "C", cur="USD"), fx=fx, more=cash_report(USD=(0, 7500)))
+    near(r.e1kv_fields["865"], 500); near(r.e1kv_fields["994"], 1000)
+    near(r.tax_due, 500 * 0.25 + 1000 * 0.275)
+    account = r.currency_accounts.iloc[0]
+    near(account["balance"], 7500); near(account["avg_cost_eur"], 6500 / 7500, tol=1e-6)
+
+
+def test_currency_average_and_partial_use():
+    # 1,000 at 1.00 and 1,000 at 0.80 average 0.90; 500 of them converted at 0.96 gain 30.
+    r = run(to_usd("20250110", 1000, 1000) + to_usd("20250210", 800, 1000) + to_eur("20250310", 500, 480))
+    near(r.e1kv_fields["865"], 30)
+    near(r.currency_accounts.iloc[0]["avg_cost_eur"], 0.9, tol=1e-6)
+
+
+def test_dividend_reaches_the_account_net_of_tax():
+    # Booked as +100 and -15 on one day; the 15 never arrived and must not count as spent dollars.
+    dividend = cash("D", "Dividends", 100, "US1", cur="USD") + cash("D - US TAX", "Withholding Tax", -15, "US1", cur="USD")
+    r = run(to_usd("20250110", 1000, 1000), dividend, fx=FixedFx({"USD": 0.9}))
+    near(r.e1kv_fields["865"], 0); near(r.e1kv_fields["892"], 0)
+    near(r.currency_accounts.iloc[0]["avg_cost_eur"], (1000 + 85 * 0.9) / 1085, tol=1e-6)
+
+
+def test_currency_loss_offsets_securities_but_not_interest():
+    loss = to_usd("20250110", 1000, 1000) + to_eur("20250610", 1000, 700)
+    r = run(loss, cash("D", "Dividends", 1000, "GB1") + cash("CREDIT INT", "Broker Interest Received", 400))
+    near(r.e1kv_fields["892"], 300); near(r.tax_due, 700 * 0.275 + 400 * 0.25)
+    r = run(loss, cash("CREDIT INT", "Broker Interest Received", 400))
+    near(r.tax_due, 100); near(r.unused_loss, 300)
+
+
+def test_share_loss_order_with_currency_gains():
+    # E1kv note 19: 27.5% income first, foreign tax credits last. Loss 1,000.
+    gain = to_usd("20250110", 1000, 1000) + to_eur("20250610", 1000, 2000)
+    r = run(LOSS_1000 + gain, cash("D", "Dividends", 300, "GB1"))
+    near(r.tax_due, (1000 - 700) * 0.25)
+    credited = cash("D", "Dividends", 1000, "US1") + cash("D - US TAX", "Withholding Tax", -150, "US1")
+    r = run(LOSS_1000 + gain, credited)
+    near(r.tax_due, 1000 * 0.275 - 150); near(r.wht_lost_to_offset, 0)
+
+
+def test_margin_loan_is_not_taxed():
+    # Ro 2016/15/0026: shares on credit at 1.00, loan repaid at 0.80. The 200 are no capital income.
+    fx = FixedFx({("USD", "20250110"): 1.0, ("USD", "20250610"): 0.8})
+    trades = trade("STK", "B", "US1", "20250110", 10, 100, "O", cur="USD") + to_usd("20250610", 800, 1000)
+    r = run(trades, fx=fx, more=cash_report(USD=(0, 0)))
+    near(r.e1kv_fields["865"], 0); near(r.e1kv_fields["892"], 0)
+    assert "FX_LOAN" in codes(r) and "FX_CASH_MISMATCH" not in codes(r)
+    assert "FX_OPENING_UNKNOWN" in codes(run(trades, fx=fx))
+
+
+def test_switch_between_floating_currencies_moves_the_cost():
+    # Rz 6201: dollars to francs is no exchange. The 1,000 euro stay the cost of the 900 francs.
+    fx = FixedFx({"USD": 1.2, "CHF": 1.3, "DKK": 0.13})
+    swap = to_usd("20250110", 1000, 1000) + trade("CASH", "USD.CHF", "", "20250210", -1000, 0.9, cur="CHF")
+    r = run(swap, fx=fx)
+    near(r.e1kv_fields["865"], 0)
+    near(r.currency_accounts.set_index("currency").loc["CHF", "avg_cost_eur"], 1000 / 900, tol=1e-6)
+    r = run(swap + trade("CASH", "EUR.CHF", "", "20250310", 950, 900 / 950, cur="CHF"), fx=fx)
+    near(r.e1kv_fields["892"], 50)
+    # The krone is tied to the euro, so this one is taxable: 1,000 dollars worth 1,200 euro.
+    r = run(to_usd("20250110", 1000, 1000) + trade("CASH", "USD.DKK", "", "20250210", -1000, 9, cur="DKK"), fx=fx)
+    near(r.e1kv_fields["865"], 200)
+
+
+def test_opening_cash_balance():
+    convert = to_eur("20250610", 1000, 950)
+    fx = FixedFx({("USD", "20250101"): 0.9})
+    report = cash_report(USD=(1000, 0))
+    r = run(convert, fx=fx, more=report)
+    near(r.e1kv_fields["865"], 50, "rate at the start of the statement")
+    assert "FX_OPENING" in codes(r)
+    r = run(convert, fx=fx, more=report, opening_positions={"CASH:USD": OpeningPosition(0, 0.8)})
+    near(r.e1kv_fields["865"], 150, "rate entered by hand")
+    assert "FX_OPENING" not in codes(r)
+    earlier = statement(to_usd("20240610", 700, 1000))
+    r = run(convert, fx=fx, more=report, history=[earlier])
+    near(r.e1kv_fields["865"], 250, "earlier statement")
+    assert "FX_CASH_MISMATCH" in codes(run(convert, fx=fx, more=cash_report(USD=(1000, 400))))
+    assert "FX_MISSING" in codes(run(convert, more=report)) and "FX_MISSING" not in codes(r)
+
+
+def test_currency_transfers_are_not_taxed():
+    fx = FixedFx({("USD", "20250301"): 0.7, ("USD", "20250401"): 0.9})
+    r = run(to_usd("20250110", 1000, 1000), cash("OUT", "Deposits/Withdrawals", -400, day="20250301", cur="USD"), fx=fx)
+    near(r.e1kv_fields["892"], 0); near(r.currency_accounts.iloc[0]["balance"], 600)
+    assert "FX_WITHDRAWAL" in codes(r)
+    r = run(to_eur("20250610", 500, 500), cash("IN", "Deposits/Withdrawals", 500, day="20250401", cur="USD"), fx=fx)
+    near(r.e1kv_fields["865"], 50)
+    assert "FX_DEPOSIT" in codes(r)
+
+
+def test_cash_movements_of_trades():
+    parsed = statement(
+        trade("STK", "A", "US1", "20250110", 10, 100, "O", cur="USD", comm=-1, taxes=-2)
+        + trade("STK", "B", "US2", "20250111", 10, 100, "O", cur="USD", comm=-3, ibCommissionCurrency="EUR")
+        + trade("FUT", "ES", "", "20250112", 1, 5000, "O", cur="USD", comm=-2, mult=50)
+        + trade("STK", "C", "DE1", "20250113", 10, 100, "O"))
+    assert [(m["kind"], round(m["amount"], 2)) for m in parsed.cash_movements.to_dict("records")] == [
+        ("trade", -1003), ("trade", -1000), ("trade", -2)]
+
+
+def test_random_currency_years_against_independent_reference():
+    """300 random years. The reference keeps total cost instead of an average, in exact fractions."""
+    rng = random.Random(865)
+    for case in range(300):
+        legs, fx, usd, cost, debt = "", {}, Fraction(0), Fraction(0), Fraction(0)
+        gains = losses = Fraction(0)
+        for step in range(rng.randint(2, 16)):
+            day = f"2025{step // 2 + 1:02d}{step % 2 * 10 + 10}"
+            amount, rate = rng.randint(1, 9) * 100, Fraction(rng.randint(70, 130), 100)
+            fx["USD", day] = float(rate)
+            action = rng.choice(["buy", "sell", "shares", "shares sold"])
+            if action in {"buy", "shares sold"}:
+                legs += to_usd(day, float(amount * rate), amount) if action == "buy" else \
+                    trade("STK", f"S{step}", f"S{step}", day, -1, amount, "O", cur="USD")
+                repaid = min(debt, amount)
+                debt -= repaid; usd += amount - repaid; cost += (amount - repaid) * rate
+            else:
+                legs += to_eur(day, amount, float(amount * rate)) if action == "sell" else \
+                    trade("STK", f"S{step}", f"S{step}", day, 1, amount, "O", cur="USD")
+                owned = min(usd, amount)
+                part = cost * owned / usd if usd else Fraction(0)
+                pnl = owned * rate - part
+                gains, losses = gains + max(pnl, 0), losses + min(pnl, 0)
+                usd -= owned; cost -= part; debt += amount - owned
+        dividends = [(rng.randint(0, 900), w) for w in (0.0, 0.15)]
+        interest = rng.randint(0, 200)
+        cashes = "".join(cash("D", "Dividends", g, f"{c}9") + (cash(f"D - {c} TAX", "Withholding Tax", -g * w, f"{c}9") if w else "")
+                         for (g, w), c in zip(dividends, ("GB", "US")) if g)
+        cashes += cash("CREDIT INT", "Broker Interest Received", interest) if interest else ""
+        r = run(legs, cashes, fx=FixedFx(fx), more=cash_report(USD=(0, float(usd - debt))))
+
+        left, tax, total = float(-losses), interest * 0.25, float(interest)
+        for income, net_rate in ((dividends[0][0], 0.275), (float(gains), 0.25), (dividends[1][0], 0.125)):
+            eaten = min(left, income); left -= eaten
+            tax += (income - eaten) * net_rate; total += income - eaten
+        near(r.e1kv_fields["865"], float(gains), f"case {case} KZ 865")
+        near(r.e1kv_fields["892"], float(-losses), f"case {case} KZ 892")
+        near(r.tax_due, 0.0 if total <= 22 else tax, f"case {case} tax", 0.011)
+        assert "FX_CASH_MISMATCH" not in codes(r), f"case {case} balance"
+        if not r.tax_timeline.empty:
+            near(float(r.tax_timeline.iloc[-1]["tax_pot"]), r.tax_due, f"case {case} pot")
+        if not r.below_threshold:
+            near(simulate_e1kv(r.e1kv_fields, RICH, 2025)["balance"], r.tax_due, f"case {case} filed form", 0.03)
 
 
 # ── properties ──────────────────────────────────────────────────────────────

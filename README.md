@@ -79,10 +79,11 @@ run it, and download the **XML**. Set the date format to `yyyyMMdd`.
 | Section | Needed for |
 |---|---|
 | Account Information | the account's base currency |
-| Trades (level: Execution) | gains; *Sub Category* tells ETFs from shares, *Notes/Codes* marks exercised options, *Underlying Symbol* links them to shares |
+| Trades (level: Execution) | gains, including currency conversions; *Sub Category* tells ETFs from shares, *Notes/Codes* marks exercised options, *Underlying Symbol* links them to shares |
 | Cash Transactions (level: Detail) | dividends, interest, withholding tax |
 | Corporate Actions | splits |
 | Open Positions | checking holdings, year-end planner |
+| Cash Report | opening and closing balance per currency, for currency gains |
 
 Upload it via *Choose file…*; the **✕** next
 to the file, or **Clear** in the input card, resets everything. Export **one Flex Query per
@@ -97,7 +98,7 @@ year's file too: add it under *Earlier years*. It only supplies what you paid.
 | Task | Command |
 |---|---|
 | Engine smoke test (no server) | `python smoke_test.py` |
-| Accuracy tests (offline, about 3 seconds) | `python accuracy_test.py` |
+| Accuracy tests (offline, about 15 seconds) | `python accuracy_test.py` |
 | Frontend type-check + production build | `npm run build --prefix frontend` |
 | Frontend preview of the build | `npm run preview --prefix frontend` |
 
@@ -126,7 +127,8 @@ Altbestand selection recalculates without re-parsing.
 | Kennzahl | Meaning | Basket |
 |---|---|---|
 | `994` | Foreign stock/ETF/bond realized **gains** (Substanzgewinne) | 27.5% |
-| `892` | Foreign stock/ETF/bond realized **losses** (§27 Abs 3) | 27.5% |
+| `865` | **Currency gains** on foreign cash (§27 Abs 3, form note 8) | **25%** |
+| `892` | Foreign stock/ETF/bond and currency **losses** (§27 Abs 3) | 27.5% |
 | `857` | Non-securitised **derivatives** w/o freiwilliger Steuerabzug — gains AND losses, signed net (§27a Abs. 2) | **General tariff** |
 | `863` | Foreign **dividends** + **bond coupon interest** (§27 Abs. 2) | 27.5% |
 | `898` / `937` | ETF **distributions** / **deemed distributions** (§186 InvFG) | 27.5% |
@@ -134,8 +136,11 @@ Altbestand selection recalculates without re-parsing.
 | `998` | Creditable foreign WHT (27.5% basket), capped at the **treaty rate per payer** | — |
 | `901` | Creditable foreign WHT (25% basket) | — |
 
-- **Three pots, no cross-netting:** 27.5% securities, 25% bank interest, tariff for options.
-  Losses offset gains of the same pot and year only.
+- **Three pots, no cross-netting:** securities and foreign cash (27.5% and 25%), bank interest
+  (25%), tariff for options. Losses offset gains of the same pot and year only.
+- **Foreign cash:** converting a balance into euro, or paying for shares with it, is a taxable
+  exchange (EStR Rz 6201 to 6201b). The engine keeps a moving average per currency; margin loans
+  are tracked but not taxed. The opening balance needs the earlier years or your average rate.
 - **Options** are priced at your marginal rate once you enter your other income, including the
   EUR 730 allowance for employees. Exercised options move their premium into the shares.
 - **WHT credit** is capped per payer at the treaty rate and shrinks when losses consume the
@@ -146,8 +151,7 @@ Altbestand selection recalculates without re-parsing.
 - **Pre-2011 Altbestand** (§124b Z 185 EStG) is exempt — mark ISINs (and optional per-ISIN
   quantities) in the dashboard; SELLs deplete the exempt pool first.
 - **ETFs** need the yearly OeKB figures, entered under *ETFs & Funds*. **Splits** apply after you
-  confirm them. **Mutual funds, futures, bonds, warrants and currency trades** go to the manual
-  queue. **Currency gains on foreign cash** are not calculated; the checks say so.
+  confirm them. **Mutual funds, futures, bonds and warrants** go to the manual queue.
 - **FX:** ECB reference rate for the trade date → nearest prior business day → IBKR
   `fxRateToBase` → `1.0` fallback. Never crashes; every value carries an FX-source audit record.
 

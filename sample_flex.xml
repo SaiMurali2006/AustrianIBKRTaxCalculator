@@ -13,6 +13,8 @@
                 <Trade currency="USD" fxRateToBase="0.8600" assetCategory="OPT" subCategory="P" symbol="KO    250919P00070000" description="KO 19SEP25 70 P" isin="" underlyingSymbol="KO" multiplier="100" strike="70" expiry="20250919" putCall="P" dateTime="20250805;104500" settleDateTarget="20250806" quantity="-1" tradePrice="1.80" proceeds="180" ibCommission="-1.05" openCloseIndicator="O" cost="-178.95" fifoPnlRealized="0" buySell="SELL"/>
                 <Trade currency="USD" fxRateToBase="0.8510" assetCategory="OPT" subCategory="P" symbol="KO    250919P00070000" description="KO 19SEP25 70 P" isin="" underlyingSymbol="KO" multiplier="100" strike="70" expiry="20250919" putCall="P" dateTime="20250919;162000" settleDateTarget="20250919" quantity="1" tradePrice="0" proceeds="0" ibCommission="0" openCloseIndicator="C" notes="A" cost="178.95" fifoPnlRealized="0" buySell="BUY"/>
                 <Trade currency="USD" fxRateToBase="0.8510" assetCategory="STK" subCategory="COMMON" symbol="KO" description="COCA-COLA CO/THE" isin="US1912161007" dateTime="20250919;162000" settleDateTarget="20250922" quantity="100" tradePrice="70" proceeds="-7000" ibCommission="0" openCloseIndicator="O" notes="A" cost="6821.05" fifoPnlRealized="0" buySell="BUY"/>
+                <Trade currency="USD" fxRateToBase="0.9761" assetCategory="CASH" subCategory="" symbol="EUR.USD" description="EUR.USD" isin="" dateTime="20250114;100000" settleDateTarget="20250116" quantity="-16000" tradePrice="1.0245" proceeds="16392" ibCommission="-1.73" ibCommissionCurrency="EUR" openCloseIndicator="" cost="0" fifoPnlRealized="0" buySell="SELL"/>
+                <Trade currency="USD" fxRateToBase="0.8651" assetCategory="CASH" subCategory="" symbol="EUR.USD" description="EUR.USD" isin="" dateTime="20251110;110000" settleDateTarget="20251112" quantity="6000" tradePrice="1.156" proceeds="-6936" ibCommission="-1.73" ibCommissionCurrency="EUR" openCloseIndicator="" cost="0" fifoPnlRealized="0" buySell="BUY"/>
             </Trades>
             <CashTransactions>
                 <CashTransaction currency="EUR" fxRateToBase="1" symbol="" description="CASH RECEIPTS / ELECTRONIC FUND TRANSFERS" isin="" dateTime="20250110" settleDate="20250110" reportDate="20250110" amount="25000" type="Deposits/Withdrawals"/>
@@ -26,6 +28,11 @@
                 <CashTransaction currency="EUR" fxRateToBase="1" symbol="" description="WITHHOLDING @ 20% ON CREDIT INT FOR MAY-2025" isin="" dateTime="20250604" settleDate="20250604" reportDate="20250604" amount="-3.68" type="Withholding Tax"/>
                 <CashTransaction currency="USD" fxRateToBase="0.8600" symbol="" description="USD DEBIT INT FOR SEP-2025" isin="" dateTime="20251003" settleDate="20251003" reportDate="20251003" amount="-12.75" type="Broker Interest Paid"/>
             </CashTransactions>
+            <CashReport>
+                <CashReportCurrency currency="CHF" levelOfDetail="Currency" fromDate="20250101" toDate="20251231" startingCash="0" endingCash="39.65"/>
+                <CashReportCurrency currency="EUR" levelOfDetail="Currency" fromDate="20250101" toDate="20251231" startingCash="0" endingCash="11073.29"/>
+                <CashReportCurrency currency="USD" levelOfDetail="Currency" fromDate="20250101" toDate="20251231" startingCash="0" endingCash="2798.40"/>
+            </CashReport>
             <OpenPositions>
                 <OpenPosition currency="USD" fxRateToBase="0.8510" assetCategory="STK" subCategory="COMMON" symbol="AAPL" isin="US0378331005" reportDate="20251231" position="14" markPrice="271.86"/>
                 <OpenPosition currency="USD" fxRateToBase="0.8510" assetCategory="STK" subCategory="COMMON" symbol="KO" isin="US1912161007" reportDate="20251231" position="100" markPrice="66.10"/>

@@ -3,6 +3,9 @@ import { isoDate } from "../api/amounts";
 import type { CalcResult, ParseResult } from "../api/client";
 import type { ControlsState } from "./Controls";
 
+/** Key prefix the engine expects for an opening balance in foreign cash. */
+const CASH = "CASH:";
+
 /** Facts only the person can supply. Rendered when the statement raises the question. */
 export function Adjustments({
   parse,
@@ -16,13 +19,14 @@ export function Adjustments({
   set: (patch: Partial<ControlsState>) => void;
 }) {
   const symbols = new Map<string, { symbol: string; missing: number }>();
-  Object.entries(state.openings).forEach(([key, o]) => symbols.set(key, { symbol: o.symbol, missing: o.missing }));
+  Object.entries(state.openings).filter(([key]) => !key.startsWith(CASH)).forEach(([key, o]) => symbols.set(key, { symbol: o.symbol, missing: o.missing }));
   result?.missing_basis.forEach((m) => {
     const key = m.isin || m.symbol;
     const known = state.openings[key]?.missing ?? 0;
     symbols.set(key, { symbol: m.symbol, missing: Math.max(known, m.quantity) });
   });
-  if (parse.splits.length === 0 && symbols.size === 0 && !parse.hasLending) return null;
+  const balances = (result?.currency_accounts ?? []).filter((a) => a.opening > 0 && (a.assumed || state.openings[CASH + a.currency]));
+  if (parse.splits.length === 0 && symbols.size === 0 && balances.length === 0 && !parse.hasLending) return null;
 
   return (
     <Card className="stack">
@@ -61,6 +65,31 @@ export function Adjustments({
                 <div>
                   <span className="field-label">Average cost, EUR per share</span>
                   <AmountInput kind="exact" label={`Average cost of ${symbol} in EUR`} value={o.avgCostEur} onChange={(v) => patch({ avgCostEur: v })} />
+                </div>
+              </div>
+            );
+          })}
+        </>
+      )}
+
+      {balances.length > 0 && (
+        <>
+          <div className="statcard__sub">
+            You held foreign cash at the start of the statement. Its cost decides the currency gain. Upload the earlier years,
+            or enter the average rate you paid. Until then the rate at the start of the statement is used.
+          </div>
+          {balances.map(({ currency, opening }) => {
+            const key = CASH + currency;
+            return (
+              <div className="toolbar" key={key} style={{ margin: 0 }}>
+                <div className="grow">
+                  <strong>{currency} cash</strong>
+                  <div className="statcard__sub">{opening.toLocaleString("en-US")} {currency} at the start</div>
+                </div>
+                <div>
+                  <span className="field-label">Average cost, EUR per 1 {currency}</span>
+                  <AmountInput kind="exact" label={`Average cost of one ${currency} in EUR`} value={state.openings[key]?.avgCostEur ?? null}
+                    onChange={(avgCostEur) => set({ openings: { ...state.openings, [key]: { symbol: currency, missing: 0, quantity: opening, avgCostEur } } })} />
                 </div>
               </div>
             );

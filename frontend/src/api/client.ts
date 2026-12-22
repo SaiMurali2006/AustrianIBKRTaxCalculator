@@ -115,6 +115,17 @@ export interface MissingBasis {
   assumed_cost_eur: number;
 }
 
+export interface CurrencyAccount {
+  currency: string;
+  opening: number;
+  assumed: boolean;
+  balance: number;
+  avg_cost_eur: number;
+  broker_balance: number | null;
+  gain_eur: number;
+  loss_eur: number;
+}
+
 export interface PlanSide {
   tax_due: number;
   total_due: number;
@@ -204,6 +215,9 @@ export interface CalcResult {
   regular_option: RegularOption | null;
   checks: Check[];
   positions: Position[];
+  currency_gain_total: number;
+  currency_loss_total: number;
+  currency_accounts: CurrencyAccount[];
   missing_basis: MissingBasis[];
   prior_year_adjustments: Row[];
   prior_year_columns: string[];

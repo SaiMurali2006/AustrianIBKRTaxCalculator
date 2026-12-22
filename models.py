@@ -49,6 +49,16 @@ CASH_COLUMNS = [
     "reportDate",
 ]
 
+# Every booking that changes a foreign cash balance. `kind`: "trade" | "income" (dividends and
+# interest, net of the tax withheld) | "expense" | "transfer" (deposit or withdrawal) |
+# "conversion" (`currency`/`amount` is what was sold, `counterCurrency`/`counterAmount` what came in).
+CASH_MOVEMENT_COLUMNS = [
+    "date", "datetime", "currency", "fxRateToBase", "amount", "kind",
+    "counterCurrency", "counterAmount", "payer", "symbol",
+]
+
+CASH_BALANCE_COLUMNS = ["currency", "starting", "ending", "fromDate"]
+
 OPEN_POSITION_COLUMNS = ["symbol", "isin", "assetCategory", "quantity", "markPrice", "currency", "fxRateToBase", "date"]
 
 
@@ -70,6 +80,8 @@ class ParsedData:
     expenses: pd.DataFrame = field(default_factory=pd.DataFrame)
     prior_year_adjustments: pd.DataFrame = field(default_factory=pd.DataFrame)
     open_positions: pd.DataFrame = field(default_factory=pd.DataFrame)
+    cash_movements: pd.DataFrame = field(default_factory=pd.DataFrame)
+    cash_balances: pd.DataFrame = field(default_factory=pd.DataFrame)
     base_currency: str = "EUR"
     fund_flag_available: bool = True
     notes: list[dict[str, str]] = field(default_factory=list)
@@ -86,7 +98,8 @@ class TaxProfile:
 
 @dataclass
 class OpeningPosition:
-    """Holding at the start of the first supplied statement."""
+    """Holding at the start of the first supplied statement. Foreign cash uses the key
+    `CASH:USD` and the average cost in EUR per unit of that currency."""
 
     quantity: float
     avg_cost_eur: float
@@ -144,6 +157,9 @@ class TaxResult:
     tax_timeline: pd.DataFrame = field(default_factory=pd.DataFrame)
     fund_distribution_total: float = 0.0
     fund_deemed_total: float = 0.0
+    currency_gain_total: float = 0.0
+    currency_loss_total: float = 0.0
+    currency_accounts: pd.DataFrame = field(default_factory=pd.DataFrame)
     tariff_income: float = 0.0
     tariff_tax: float | None = None
     total_due: float = 0.0

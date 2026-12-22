@@ -3,7 +3,8 @@
 E1kv Kennzahl mapping (foreign broker, e.g. IBKR) — verified against BMF E1kv 2025
 (version 27.06.2025):
   994  ausländische Substanzgewinne — stocks/ETFs/bonds (§27 Abs. 3, 27.5%)
-  892  realized capital losses, stocks/ETFs/bonds (§27 Abs. 3, 27.5%)
+  865  currency gains on foreign cash (§27 Abs. 3, 25%, form note 8)
+  892  realized capital losses, stocks/ETFs/bonds and foreign cash (§27 Abs. 3)
   857  Einkünfte aus nicht verbrieften Derivaten ohne freiwilligem Steuerabzug
        (§27a Abs. 2) — options/FOP net, taxed at the GENERAL TARIFF (not 27.5%)
   863  foreign dividends AND bond coupon interest (§27 Abs. 2, 27.5%)
@@ -13,9 +14,9 @@ E1kv Kennzahl mapping (foreign broker, e.g. IBKR) — verified against BMF E1kv 
   901  creditable foreign withholding tax (25% basket)
 
 Three pots, never netted against each other (§27 Abs. 8 Z 1 and Z 3 EStG):
-  27.5% pot — stocks, funds, dividends, bond interest
-  25%   pot — bank deposit interest
-  tariff    — non-securitised derivatives, priced at the person's marginal tariff
+  securities — stocks, funds, dividends, bond interest at 27.5%, currency gains at 25%
+  bank       — bank deposit interest at 25%
+  tariff     — non-securitised derivatives, priced at the person's marginal tariff
 No pot carries a loss into another year.
 """
 
@@ -23,7 +24,7 @@ from __future__ import annotations
 
 import copy
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ from models import (
 )
 from tax_tables import (
     DEFAULT_TREATY_CAP,
+    EURO_PEGGED,
     FREIGRENZE_CAPITAL,
     TARIFF,
     VERANLAGUNGSFREIBETRAG,
@@ -61,6 +63,7 @@ REPLACED = "SEE OEKB REPORT"
 LENDING_WHT = "940 (MANUAL)"
 _NO_TAX_FIELDS = {"", EXEMPT, NOT_DEDUCTIBLE, REPLACED, LENDING_WHT}
 _EPS = 1e-6
+_CASH_EPS = 0.005
 
 
 # ── shared ledger ───────────────────────────────────────────────────────────
@@ -84,6 +87,8 @@ class _Ledger:
     stock_loss: float = 0.0
     deriv_gain: float = 0.0
     deriv_loss: float = 0.0
+    fx_gain: float = 0.0
+    fx_loss: float = 0.0
     sources: dict[tuple[str, str], _Source] = field(default_factory=dict)
     bank: _Source = field(default_factory=_Source)
 
@@ -103,6 +108,9 @@ class _Ledger:
         elif kz == "857":
             self.deriv_gain += max(0.0, pnl)
             self.deriv_loss += min(0.0, pnl)
+        elif row.get("category") == "FX":
+            self.fx_gain += max(0.0, pnl)
+            self.fx_loss += min(0.0, pnl)
         elif kz in {"994", "892"}:
             self.stock_gain += max(0.0, pnl)
             self.stock_loss += min(0.0, pnl)
@@ -126,17 +134,24 @@ def _compute_tax(ledger: _Ledger) -> dict[str, float]:
     """Ledger → tax. Single source of the §27a math shared by the final calculation, the running
     pot and the planner, so they can never diverge.
 
-    Losses are set against income without a withholding-tax credit first and only then against
-    credit-bearing income, lowest credit rate first (E1kv note 19: preserve the credit as far as
-    possible). Whatever credit-bearing income is consumed loses its credit proportionally
-    (E1kv note 22)."""
-    basket_27 = ledger.stock_gain + ledger.stock_loss + sum(s.gross for s in ledger.sources.values())
-    basket_25 = ledger.bank.gross
-    taxable_27 = max(0.0, basket_27)
-    taxable_25 = max(0.0, basket_25)
-
+    Losses are set against 27.5% income without a withholding-tax credit first, then against the
+    25% currency gains, and only then against credit-bearing income, lowest credit rate first
+    (E1kv note 19: preserve the credit as far as possible). Whatever credit-bearing income is
+    consumed loses its credit proportionally (E1kv note 22). Bank interest never meets a loss."""
+    income_27 = ledger.stock_gain + sum(s.gross for s in ledger.sources.values())
     bearing = [(s.gross, s.creditable()) for s in ledger.sources.values() if s.gross > 0 and s.creditable() > 0]
     capped_27 = sum(c for _, c in bearing)
+    bearing_gross = min(sum(g for g, _ in bearing), max(0.0, income_27))
+    plain = max(0.0, income_27) - bearing_gross
+
+    left = max(0.0, -income_27) - ledger.stock_loss - ledger.fx_loss
+    used_plain = min(left, plain)
+    used_currency = min(left - used_plain, ledger.fx_gain)
+    used_bearing = min(left - used_plain - used_currency, bearing_gross)
+    left -= used_plain + used_currency + used_bearing
+
+    taxable_27 = plain - used_plain + bearing_gross - used_bearing
+    taxable_25 = max(0.0, ledger.bank.gross) + ledger.fx_gain - used_currency
     unallocated = max(0.0, sum(g for g, _ in bearing) - taxable_27)
     creditable_27 = 0.0
     for gross, credit in sorted(bearing, key=lambda s: s[1] / s[0]):
@@ -155,8 +170,7 @@ def _compute_tax(ledger: _Ledger) -> dict[str, float]:
     if below:
         net_27 = net_25 = 0.0
     return {
-        "basket_27": basket_27,
-        "basket_25": basket_25,
+        "unused_loss": left,
         "taxable_27": taxable_27,
         "taxable_25": taxable_25,
         "creditable_27": creditable_27,
@@ -587,6 +601,197 @@ class DerivativeProcessor:
         return False
 
 
+@dataclass
+class _Purse:
+    """Balance in one currency. A loan has no acquisition cost, so `qty` and `debt` never coexist."""
+
+    qty: float = 0.0
+    avg: float = 0.0
+    debt: float = 0.0
+    opening: float = 0.0
+    assumed: bool = False
+    closing_reported: float | None = None
+    gain: float = 0.0
+    loss: float = 0.0
+
+
+class CurrencyProcessor:
+    """Gains and losses on foreign cash (§27 Abs. 3 EStG, EStR Rz 6201 to 6201c).
+
+    Converting a balance into euro, or paying for shares with it, is an exchange at market value,
+    even when the shares are quoted in the same currency. A switch between two floating currencies
+    is none, so the cost moves along. A private loan yields no such income (VwGH 18.12.2017,
+    Ro 2016/15/0026): a negative balance is tracked but not taxed. Gains go to KZ 865 at 25%
+    (E1kv note 8), losses to KZ 892."""
+
+    def __init__(self, fx_provider: ECBRateProvider, opening_positions: dict[str, OpeningPosition] | None = None) -> None:
+        self.fx_provider = fx_provider
+        self.openings = {k[5:].upper(): v for k, v in (opening_positions or {}).items() if k.upper().startswith("CASH:")}
+        self.purses: dict[str, _Purse] = {}
+        self.reported = False
+        self.deposits: set[str] = set()
+        self.withdrawals: set[str] = set()
+        self.borrowed: set[str] = set()
+        self.no_opening_rate: set[str] = set()
+
+    def process(self, movements: pd.DataFrame, opening: pd.DataFrame, closing: pd.DataFrame) -> pd.DataFrame:
+        """`opening` and `closing` are the broker's own balances of the first and the last statement."""
+        self.reported = not opening.empty
+        first_day = "" if movements.empty else str(movements["date"].min())
+        for item in [] if opening.empty else opening.to_dict("records"):
+            if item["currency"] != "EUR":
+                self._open(str(item["currency"]), float(item["starting"]), str(item["fromDate"] or first_day))
+        for currency in self.openings.keys() - self.purses.keys():
+            self._open(currency, None, "")
+        for item in [] if closing.empty else closing.to_dict("records"):
+            if item["currency"] != "EUR":
+                self._purse(str(item["currency"])).closing_reported = float(item["ending"])
+
+        rows: list[dict[str, object]] = []
+        stream = [] if movements.empty else _net_income(movements).to_dict("records")
+        incoming = lambda m: m["kind"] != "conversion" and m["amount"] > 0  # noqa: E731
+        for item in sorted(stream, key=lambda m: (str(m["datetime"] or m["date"]), not incoming(m))):
+            booked = self._convert(item) if item["kind"] == "conversion" else self._move(item)
+            if item.get("_history"):
+                continue
+            for row in booked:
+                purse = self._purse(str(row["symbol"]))
+                purse.gain += max(0.0, float(row["realized_pnl_eur"]))
+                purse.loss += min(0.0, float(row["realized_pnl_eur"]))
+            rows.extend(booked)
+        return pd.DataFrame(rows)
+
+    def _purse(self, currency: str) -> _Purse:
+        return self.purses.setdefault(currency, _Purse())
+
+    def _open(self, currency: str, balance: float | None, day: str) -> None:
+        purse, given = self._purse(currency), self.openings.get(currency)
+        if balance is None:
+            balance = max(0.0, float(given.quantity)) if given else 0.0
+        purse.opening = balance
+        purse.debt = max(0.0, -balance)
+        purse.qty = max(0.0, balance)
+        if purse.qty <= _CASH_EPS:
+            purse.qty = 0.0
+        elif given is not None:
+            purse.avg = max(0.0, float(given.avg_cost_eur))
+        else:
+            purse.avg, fx = self.fx_provider.convert(1.0, currency, day, None)
+            purse.assumed = True
+            if fx.source == "Missing FX rate fallback":
+                self.no_opening_rate.add(currency)
+
+    def _move(self, item: dict[str, object]) -> list[dict[str, object]]:
+        currency, amount = str(item["currency"]), float(item["amount"])
+        if currency == "EUR" or abs(amount) <= _CASH_EPS:
+            return []
+        rate, fx = self.fx_provider.convert(1.0, currency, str(item["date"]), item.get("fxRateToBase"))
+        purse, before = self._purse(currency), self._state(currency)
+        transfer = item["kind"] == "transfer"
+        if transfer and not item.get("_history"):
+            (self.deposits if amount > 0 else self.withdrawals).add(currency)
+        if amount > 0:
+            realized = self._receive(currency, amount, rate, rate)
+        else:
+            # Moving a balance to another account is no exchange: it leaves at its own cost.
+            realized = self._spend(currency, -amount, purse.avg if transfer else rate)
+        return [self._row(item, currency, amount, rate, fx.source, before, realized)]
+
+    def _convert(self, item: dict[str, object]) -> list[dict[str, object]]:
+        sold, bought = str(item["currency"]), str(item["counterCurrency"])
+        given, received = abs(float(item["amount"])), abs(float(item["counterAmount"]))
+        if given <= _CASH_EPS or received <= _CASH_EPS or sold == bought:
+            return []
+        day, actual = str(item["date"]), "actual conversion rate"
+        if "EUR" in {sold, bought}:
+            # Rz 6201c: the rate of the conversion itself, not the ECB's.
+            foreign, amount, rate = (bought, received, given / received) if sold == "EUR" else (sold, given, received / given)
+            before = self._state(foreign)
+            if sold == "EUR":
+                return [self._row(item, foreign, amount, rate, actual, before, self._receive(foreign, amount, rate, rate))]
+            return [self._row(item, foreign, -amount, rate, actual, before, self._spend(foreign, amount, rate))]
+
+        rate, fx = self.fx_provider.convert(1.0, sold, day, item.get("fxRateToBase"))
+        market = given * rate / received
+        purse, before, before_in = self._purse(sold), self._state(sold), self._state(bought)
+        if {sold, bought} & EURO_PEGGED:
+            realized, cost = self._spend(sold, given, rate), market
+        else:
+            owned = min(given, purse.qty)
+            cost = (owned * purse.avg + (given - owned) * rate) / received
+            self._spend(sold, given, purse.avg)
+            realized = 0.0
+        out = self._row(item, sold, -given, rate, fx.source, before, realized)
+        settled = self._receive(bought, received, cost, market)
+        return [out, self._row(item, bought, received, cost, fx.source, before_in, settled)]
+
+    def _receive(self, currency: str, amount: float, cost: float, value: float) -> float:
+        """Money that repays a loan is spent at once; only the rest joins the balance."""
+        purse = self._purse(currency)
+        repaid = min(amount, purse.debt)
+        purse.debt -= repaid
+        kept = amount - repaid
+        if kept > _CASH_EPS:
+            purse.avg = (purse.qty * purse.avg + kept * cost) / (purse.qty + kept)
+            purse.qty += kept
+        return repaid * (value - cost)
+
+    def _spend(self, currency: str, amount: float, value: float) -> float:
+        purse = self._purse(currency)
+        owned = min(amount, purse.qty)
+        realized = owned * (value - purse.avg)
+        purse.qty -= owned
+        if purse.qty <= _CASH_EPS:
+            purse.qty = purse.avg = 0.0
+        if amount - owned > _CASH_EPS:
+            purse.debt += amount - owned
+            self.borrowed.add(currency)
+        return realized
+
+    def _state(self, currency: str) -> tuple[float, float]:
+        purse = self._purse(currency)
+        return purse.qty - purse.debt, purse.avg
+
+    def _row(
+        self, item: dict[str, object], currency: str, amount: float, rate: float, source: str,
+        before: tuple[float, float], realized: float,
+    ) -> dict[str, object]:
+        realized = realized if abs(realized) > _EPS else 0.0
+        quantity, average = self._state(currency)
+        return {
+            **_BLANK_ROW,
+            "date": str(item["date"]), "category": "FX", "symbol": currency, "buy_sell": "IN" if amount > 0 else "OUT",
+            "quantity": abs(amount), "price_original": 1.0, "currency": currency, "ecb_rate": rate, "fx_source": source,
+            "price_eur": rate, "old_quantity": before[0], "old_avg_cost_eur": before[1],
+            "new_quantity": quantity, "new_avg_cost_eur": average, "realized_pnl_eur": realized,
+            "e1kv_field": "865" if realized > 0 else "892" if realized < 0 else "",
+            "basis_source": " ".join(str(item[k]) for k in ("kind", "symbol") if item.get(k)),
+        }
+
+    def accounts(self) -> pd.DataFrame:
+        rows = [
+            {
+                "currency": currency, "opening": round(p.opening, 2), "assumed": p.assumed,
+                "balance": round(p.qty - p.debt, 2), "avg_cost_eur": round(p.avg, 6),
+                "broker_balance": None if p.closing_reported is None else round(p.closing_reported, 2),
+                "gain_eur": _cents(p.gain), "loss_eur": _cents(p.loss),
+            }
+            for currency, p in sorted(self.purses.items())
+        ]
+        return pd.DataFrame(rows)
+
+
+def _net_income(movements: pd.DataFrame) -> pd.DataFrame:
+    """Tax withheld at source never reached the account, so a dividend arrives net."""
+    income = movements["kind"].eq("income")
+    if not income.any():
+        return movements
+    keys = ["date", "currency", "payer", "_history"]
+    others = [c for c in movements.columns if c not in {*keys, "amount"}]
+    netted = movements[income].groupby(keys, as_index=False, sort=False).agg({"amount": "sum", **{c: "first" for c in others}})
+    return pd.concat([movements[~income], netted], ignore_index=True)
+
+
 _BLANK_ROW: dict[str, object] = {
     "date": "", "category": "", "symbol": "", "isin": "", "buy_sell": "", "quantity": "",
     "price_original": "", "currency": "", "ecb_rate": 1.0, "fx_source": "", "price_eur": 0.0,
@@ -659,6 +864,13 @@ class TaxAggregator:
         )
         _, _, stock_audit = capital.process(stocks)
 
+        currency = CurrencyProcessor(self.fx_provider, opening_positions)
+        statements = [*sorted(history, key=years_in_parsed), parsed]
+        currency_audit = currency.process(
+            _with_history(parsed.cash_movements, [h.cash_movements for h in history]),
+            statements[0].cash_balances, parsed.cash_balances,
+        )
+
         fund_isins = {p.isin for p in capital.positions.values() if p.is_fund and p.isin} | {r.isin for r in fund_reports}
         replaced = {
             r.isin for r in fund_reports
@@ -671,6 +883,7 @@ class TaxAggregator:
             self._cash_rows(parsed.bond_interest, "BOND_INT", "863", "998", "interest"),
             self._cash_rows(parsed.bank_interest, "BANK_INT", "861", "901", "interest"),
             self._cash_rows(parsed.expenses, "FEE", NOT_DEDUCTIBLE, NOT_DEDUCTIBLE, "interest"),
+            currency_audit,
         ]
         if self.lending_to_tariff:
             frames.append(self._cash_rows(parsed.pil_payments, "LENDING", "857", LENDING_WHT, "dividend"))
@@ -703,11 +916,12 @@ class TaxAggregator:
         dividends, bonds = ledger.gross("DIV"), ledger.gross("BOND_INT")
         fund_dist, fund_deemed = ledger.gross("FUND_DIST"), ledger.gross("FUND_INC")
         # KZ 857 carries the SIGNED NET of non-securitised derivative gains and losses. KZ 892
-        # carries ONLY foreign stock/ETF/bond Substanzverluste. KZ 998/901 carry only what is
+        # carries the Substanzverluste of shares, funds and foreign cash. KZ 998/901 carry only what is
         # creditable after the treaty cap and after loss offsetting (E1kv note 22).
         fields = {
             "994": _cents(stock_gain),
-            "892": _cents(abs(stock_loss)),
+            "865": _cents(ledger.fx_gain),
+            "892": _cents(abs(stock_loss + ledger.fx_loss)),
             "857": _cents(ledger.tariff),
             "863": _cents(dividends + bonds),
             "898": _cents(fund_dist),
@@ -730,6 +944,7 @@ class TaxAggregator:
                 "Funds": _cents(fund_dist + fund_deemed),
                 "Bond Interest": _cents(bonds),
                 "Bank Interest": _cents(ledger.bank.gross),
+                "Foreign Cash": _cents(ledger.fx_gain + ledger.fx_loss),
             },
             audit=audit,
             manual_processing=parsed.funds.copy(),
@@ -749,6 +964,9 @@ class TaxAggregator:
             bank_interest_total=_cents(ledger.bank.gross),
             fund_distribution_total=_cents(fund_dist),
             fund_deemed_total=_cents(fund_deemed),
+            currency_gain_total=_cents(ledger.fx_gain),
+            currency_loss_total=_cents(ledger.fx_loss),
+            currency_accounts=currency.accounts(),
             excess_wht=_cents(tax["above_cap"] + tax["lost_to_offset"]),
             wht_above_cap=_cents(tax["above_cap"]),
             wht_lost_to_offset=_cents(tax["lost_to_offset"]),
@@ -759,7 +977,7 @@ class TaxAggregator:
             total_due=_cents(tax_due + (tariff_tax or 0.0)),
             regular_option=regular,
             non_deductible_total=_cents(non_deductible),
-            unused_loss=_cents(max(0.0, -tax["basket_27"])),
+            unused_loss=_cents(tax["unused_loss"]),
             below_threshold=below,
             excluded_isins=sorted(excluded),
             tax_year=tax_year,
@@ -767,7 +985,7 @@ class TaxAggregator:
             positions=self._positions(capital, parsed, ledger, tax),
         )
         result.tax_timeline = self._tax_timeline(audit, tax_year)
-        result.checks = _checks(parsed, result, capital, derivatives, self, fund_reports, splits, history)
+        result.checks = _checks(parsed, result, capital, derivatives, currency, self, fund_reports, splits, history)
         return result
 
     # ── cash ────────────────────────────────────────────────────────────────
@@ -844,6 +1062,8 @@ class TaxAggregator:
                 continue
             kz = str(r["e1kv_field"])
             event, basket = _EVENTS.get(kz, ("Income", "27.5%"))
+            if kz == "892" and r["category"] == "FX":
+                event = "Currency loss"
             if kz == "863" and r["category"] == "BOND_INT":
                 event = "Bond interest"
             if kz == "857" and r["category"] == "LENDING":
@@ -853,7 +1073,7 @@ class TaxAggregator:
             if self.profile.other_income is not None:
                 tariff_pot = 0.0 if tax["below_threshold"] else _cents(_tariff_tax(self.profile, ledger.tariff, tax_year))
             # A negative pot is floored at 0: this much income in it stays tax-free from here on.
-            recover = max(0.0, -tax["basket_27"]) + max(0.0, -tax["basket_25"])
+            recover = tax["unused_loss"] + max(0.0, -ledger.bank.gross)
             taxable = r["price_eur"] if kz in {"998", "901"} else r["realized_pnl_eur"]
             rows.append({
                 "date": str(r.get("date", "")),
@@ -939,6 +1159,7 @@ _EVENTS = {
     "898": ("Fund distribution", "27.5%"),
     "937": ("Deemed fund income", "27.5%"),
     "861": ("Bank interest", "25%"),
+    "865": ("Currency gain", "25%"),
     "998": ("Withholding tax", "credit"),
     "901": ("Withholding tax", "credit"),
 }
@@ -951,6 +1172,7 @@ def _checks(
     result: TaxResult,
     capital: CapitalGainsProcessor,
     derivatives: DerivativeProcessor,
+    currency: CurrencyProcessor,
     engine: TaxAggregator,
     fund_reports: Sequence[FundReport],
     splits: Sequence[SplitAdjustment],
@@ -997,12 +1219,16 @@ def _checks(
             "Symbol field to the Flex Query so the premium can move into the shares.")
 
     if not audit.empty:
-        sources = audit["fx_source"].astype(str)
-        no_rate = audit[sources.eq("Missing FX rate fallback")]
+        # A cash movement repeats the rate of its trade or dividend; count each booking once.
+        day_rate = audit["currency"].astype(str) + audit["date"].astype(str)
+        is_cash = audit["category"].eq("FX")
+        booked = audit[~is_cash | ~day_rate.isin(day_rate[~is_cash])]
+        sources = booked["fx_source"].astype(str)
+        no_rate = booked[sources.eq("Missing FX rate fallback")]
         if len(no_rate):
             add("critical", "FX_MISSING", f"{len(no_rate)} row(s) converted 1:1 for lack of a rate",
                 f"No ECB and no broker rate for {names(no_rate['currency'])}. Go online once so the ECB history can load.")
-        fallback = audit[sources.eq("IBKR fxRateToBase fallback")]
+        fallback = booked[sources.eq("IBKR fxRateToBase fallback")]
         if len(fallback):
             add("warning", "FX_FALLBACK", f"{len(fallback)} row(s) use the broker's rate instead of the ECB's",
                 f"Currencies: {names(fallback['currency'])}.")
@@ -1100,15 +1326,59 @@ def _checks(
             "§39 Abs. 1 EStG: nothing is due and nothing needs to be declared.")
 
     foreign = not audit.empty and audit["currency"].astype(str).str.upper().ne("EUR").any()
-    if foreign:
+    if foreign and parsed.cash_movements.empty:
         add("warning", "FX_CASH_GAINS", "Currency gains on foreign cash are not calculated",
             "Spending or converting a USD balance is a taxable exchange (EStR Rz 6201b, KZ 865 at 25%, losses KZ 892).")
+    _currency_checks(currency, result, add)
     if result.bank_interest_total > 0:
         add("info", "BROKER_INTEREST_RATE", "Broker interest is taxed at 25%",
             "§27a Abs. 1 Z 1 EStG names credit institutions. If the paying entity is an investment firm, the tariff may apply.")
 
     order = {"critical": 0, "warning": 1, "info": 2}
     return sorted(out, key=lambda c: order[c["severity"]])
+
+
+def _currency_checks(currency: CurrencyProcessor, result: TaxResult, add: Callable[[str, str, str, str], None]) -> None:
+    accounts = result.currency_accounts
+    if accounts.empty:
+        return
+    names = lambda items: ", ".join(sorted(items))  # noqa: E731
+    if currency.no_opening_rate:
+        add("critical", "FX_MISSING", f"No exchange rate for your opening {names(currency.no_opening_rate)} balance",
+            "It is valued 1:1. Go online once so the ECB history can load, or enter the average rate you paid.")
+    assumed = accounts[accounts["assumed"]]
+    if len(assumed):
+        add("warning", "FX_OPENING", f"Cost of your opening {names(assumed['currency'])} balance is assumed",
+            "The exchange rate at the start of the statement is used. Upload the earlier years, or enter the average "
+            "rate you paid.")
+    reported = pd.to_numeric(accounts["broker_balance"])
+    off = accounts[(reported - accounts["balance"]).abs() > 1.0]
+    if len(off):
+        add("warning", "FX_CASH_MISMATCH", f"{names(off['currency'])} cash differs from the broker's balance",
+            "A booking is missing, such as a transfer or a futures settlement. The currency gains can be wrong.")
+    if not currency.reported:
+        unknown = set(accounts["currency"]) - set(currency.openings)
+        short = unknown & currency.borrowed
+        if short:
+            add("warning", "FX_OPENING_UNKNOWN", f"{names(short)} balance falls below zero",
+                "That is either a margin loan, which is not taxed, or foreign cash you already held, whose gain is missing "
+                "here. Add the Cash Report section to the Flex Query to settle it.")
+        elif unknown:
+            add("warning", "FX_NO_CASH_REPORT", f"Opening {names(unknown)} balance unknown",
+                "Zero is assumed. Add the Cash Report section to the Flex Query so the balance can be checked.")
+    elif currency.borrowed:
+        add("info", "FX_LOAN", f"{names(currency.borrowed)} margin loan is not taxed",
+            "Currency gains and losses on a private loan are no capital income (VwGH 18.12.2017, Ro 2016/15/0026).")
+    if currency.deposits:
+        add("warning", "FX_DEPOSIT", f"{names(currency.deposits)} deposit valued at the rate of the day",
+            "If you bought this currency earlier at another rate, the gain until the deposit is missing.")
+    if currency.withdrawals:
+        add("info", "FX_WITHDRAWAL", f"{names(currency.withdrawals)} withdrawal treated as a transfer",
+            "Moving a balance to your own account is not taxed here. Converting or spending it there is.")
+    if result.currency_gain_total or result.currency_loss_total:
+        add("info", "FX_METHOD", "Currency gains use the average cost and the 25% rate",
+            "The law prescribes the moving average for securities and names no method for cash. The 25% rate assumes a bank "
+            "deposit (E1kv note 8).")
 
 
 # ── E1kv simulator ──────────────────────────────────────────────────────────
@@ -1273,7 +1543,7 @@ def years_in_parsed(parsed: ParsedData) -> list[int]:
     statement (§27a EStG — no Verlustvortrag across years for private investors)."""
     frames = [
         parsed.stocks, parsed.options, parsed.funds, parsed.dividends, parsed.bond_interest,
-        parsed.bank_interest, parsed.cash_other, parsed.pil_payments, parsed.expenses,
+        parsed.bank_interest, parsed.cash_other, parsed.pil_payments, parsed.expenses, parsed.cash_movements,
     ]
     years: set[int] = set()
     for df in frames:
