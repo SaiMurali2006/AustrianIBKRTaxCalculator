@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
-import { IconChevron, IconInfo, IconWarn, IconShield } from "./icons";
+import { IconCheck, IconChevron, IconCopy, IconInfo, IconWarn, IconShield } from "./icons";
 import type { Row } from "../api/client";
+import { formatAmount, formOnlineAmount, parseAmount, type AmountKind } from "../api/amounts";
 
 export function eur(value: number): string {
   return `EUR ${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -145,5 +146,71 @@ export function DataTable({ columns, rows }: { columns: string[]; rows: Row[] })
         </tbody>
       </table>
     </div>
+  );
+}
+
+export function AmountInput({
+  value,
+  onChange,
+  kind = "money",
+  label,
+  placeholder = "0.00",
+  disabled,
+  signed,
+}: {
+  value: number | null;
+  onChange: (v: number | null) => void;
+  kind?: AmountKind;
+  label: string;
+  placeholder?: string;
+  disabled?: boolean;
+  signed?: boolean;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const parsed = draft === null || draft.trim() === "" ? null : parseAmount(draft, kind);
+  const invalid = draft !== null && draft.trim() !== "" && (parsed === null || (!signed && parsed < 0));
+  return (
+    <input
+      className="input mono amount"
+      inputMode="decimal"
+      aria-label={label}
+      aria-invalid={invalid}
+      placeholder={placeholder}
+      disabled={disabled}
+      value={draft ?? (value === null ? "" : formatAmount(value, kind))}
+      onFocus={(e) => {
+        setDraft(value === null ? "" : formatAmount(value, kind));
+        const field = e.currentTarget;
+        requestAnimationFrame(() => field.select());
+      }}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        const next = e.target.value.trim() === "" ? null : parseAmount(e.target.value, kind);
+        onChange(next !== null && !signed && next < 0 ? null : next);
+      }}
+      onBlur={() => {
+        if (!invalid) setDraft(null);
+      }}
+    />
+  );
+}
+
+export function CopyValue({ value }: { value: number }) {
+  const [done, setDone] = useState(false);
+  const text = formOnlineAmount(value);
+  return (
+    <button
+      className="btn btn--icon"
+      aria-label={`Copy ${text}`}
+      title={`Copy ${text}`}
+      onClick={() => {
+        navigator.clipboard.writeText(text).then(() => {
+          setDone(true);
+          setTimeout(() => setDone(false), 1200);
+        });
+      }}
+    >
+      {done ? <IconCheck size={14} /> : <IconCopy size={14} />}
+    </button>
   );
 }

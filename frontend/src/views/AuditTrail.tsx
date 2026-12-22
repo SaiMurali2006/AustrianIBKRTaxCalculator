@@ -69,26 +69,33 @@ export function AuditTrail({ result }: { result: CalcResult }) {
           download={{ kind: "audit", calcKey: result.calcKey, label: "Download Transaction Audit CSV" }}
         />
         <Section
-          title="Manual ETF/Fund Queue"
-          caption="Rows flagged for manual OeKB review — Austrian fund taxation requires per-fund reporting. Accumulating ETFs generate ausschüttungsgleiche Erträge (KZ 937, 27.5%) annually."
+          title="Manual Queue"
+          caption="Trades the engine does not calculate: mutual funds, futures, bonds, warrants, certificates and currency trades. Handle them by hand; they are missing from every figure."
           columns={result.manual_columns}
           rows={result.manual_processing}
-          emptyText="No FUND rows detected."
+          emptyText="Every trade was calculated."
           download={{ kind: "manual", calcKey: result.calcKey, label: "Download Manual Processing CSV" }}
         />
         <Section
           title="Payment in Lieu (PIL) Queue"
-          caption="Securities-lending substitute payments (EStR Rz 6228 / §27 Abs 5 Z 4) — NOT §27 Abs 2 dividends. Excluded from KZ 863. Report at the progressive income tax rate per your tax advisor."
+          caption="Substitute payments and lending fees are not dividends. They are tariff income unless the borrower is a bank (§27a Abs. 2 Z 5 EStG). Switch on “Count lending income in KZ 857” to include them."
           columns={result.pil_columns}
           rows={result.pil_payments}
           emptyText="No PIL rows detected."
         />
         <Section
           title="Corporate Actions Queue"
-          caption="Splits, spin-offs, mergers, name changes parsed from the broker statement. Cost-basis adjustments require manual handling — the engine does NOT auto-process them."
+          caption="Splits change the cost basis only after you confirm them. Spin-offs, mergers and rights issues need manual handling."
           columns={result.corporate_columns}
           rows={result.corporate_actions}
           emptyText="No corporate actions detected."
+        />
+        <Section
+          title="Corrections for Earlier Years"
+          caption="Booked in this statement but dated in an earlier year, for example a refund of last year's withholding tax. They change that year's return, not this one."
+          columns={result.prior_year_columns}
+          rows={result.prior_year_adjustments}
+          emptyText="No corrections for earlier years."
         />
       </div>
     </div>

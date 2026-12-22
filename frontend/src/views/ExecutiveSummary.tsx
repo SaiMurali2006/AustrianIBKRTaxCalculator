@@ -1,106 +1,131 @@
-import { Card, DataTable, Disclosure, eur, Notice, SectionLabel, StatCard, Pill, Button } from "../components/primitives";
+import { Button, Card, CopyValue, Disclosure, eur, Notice, Pill, StatCard } from "../components/primitives";
 import { ChartCard } from "../components/Chart";
+import { IconInfo, IconWarn } from "../components/icons";
 import { baseAxis, baseTooltip } from "../theme/chartTheme";
-import { exportUrl, type CalcResult } from "../api/client";
+import { exportUrl, type CalcResult, type Check } from "../api/client";
+
+const FIELDS: [string, string, string][] = [
+  ["994", "Substanzgewinne", "Gains on shares, ETFs and bonds · 27.5%"],
+  ["892", "Substanzverluste", "Losses on shares, ETFs and bonds, as a positive number"],
+  ["863", "Dividenden, Zinsen aus Wertpapieren", "Gross, before foreign tax · 27.5%"],
+  ["898", "Fondsausschüttungen", "ETF and fund distributions · 27.5%"],
+  ["937", "Ausschüttungsgleiche Erträge", "Income your funds kept · 27.5%"],
+  ["861", "Zinsen aus Geldeinlagen", "Broker interest on cash · 25%"],
+  ["857", "Nicht verbriefte Derivate", "Options, net of commissions · your tariff"],
+  ["998", "Anrechenbare Quellensteuer", "Creditable foreign tax on 27.5% income"],
+  ["901", "Anrechenbare Quellensteuer", "Creditable foreign tax on 25% income"],
+];
+
+function CheckItem({ check }: { check: Check }) {
+  const Icon = check.severity === "info" ? IconInfo : IconWarn;
+  return (
+    <li className={`check check--${check.severity}`}>
+      <Icon size={16} />
+      <div>
+        <strong>{check.title}</strong>
+        <div className="check__detail">{check.detail}</div>
+      </div>
+    </li>
+  );
+}
+
+function Readiness({ checks }: { checks: Check[] }) {
+  const of = (s: Check["severity"]) => checks.filter((c) => c.severity === s);
+  const critical = of("critical");
+  const warnings = of("warning");
+  const infos = of("info");
+  return (
+    <Card className="readiness">
+      <h2 className="card-title">
+        {critical.length > 0
+          ? `Not ready to file: ${critical.length} ${critical.length === 1 ? "problem" : "problems"} to solve`
+          : warnings.length > 0
+            ? `No blocking problems, ${warnings.length} ${warnings.length === 1 ? "point" : "points"} to check`
+            : "No open points found"}
+      </h2>
+      {critical.length > 0 && <ul className="checks">{critical.map((c) => <CheckItem key={c.code + c.title} check={c} />)}</ul>}
+      {warnings.length > 0 && <ul className="checks">{warnings.map((c) => <CheckItem key={c.code + c.title} check={c} />)}</ul>}
+      {infos.length > 0 && (
+        <Disclosure title={`Good to know (${infos.length})`}>
+          <ul className="checks">{infos.map((c) => <CheckItem key={c.code + c.title} check={c} />)}</ul>
+        </Disclosure>
+      )}
+    </Card>
+  );
+}
 
 export function ExecutiveSummary({ result, includeFees }: { result: CalcResult; includeFees: boolean }) {
-  const f = result.e1kv_fields;
-  const year = result.tax_year ? String(result.tax_year) : "unknown";
-
-  const cards: { label: string; value: number; tone?: "pos" | "neg"; tip: string }[] = [
-    { label: "KZ 994 · Stock realized gains", value: f["994"], tone: "pos",
-      tip: "Realized gains from foreign stock/ETF/bond sales. Moving-average cost basis. E1kv row 994 (27.5% basket)." },
-    { label: "KZ 857 · Derivative net", value: f["857"], tone: f["857"] < 0 ? "neg" : "pos",
-      tip: "Nicht verbriefte Derivate ohne freiwilligem Steuerabzug — net options/futures/FOP, signed. Taxed at your marginal tariff (§27a Abs. 2), NOT 27,5%. E1kv row 857." },
-    { label: "KZ 892 · Realized losses", value: f["892"], tone: "neg",
-      tip: "Foreign securities Substanzverluste (§27 Abs 3). Offset within the 27.5% basket only, no carry-forward. E1kv row 892." },
-    { label: "KZ 863 · Dividends + bond interest", value: f["863"], tone: "pos",
-      tip: "Gross foreign dividends and bond coupon interest (Zinserträge aus Wertpapieren, §27 Abs. 2) before tax. WHT tracked in KZ 998. E1kv row 863." },
-    { label: "KZ 998 · Creditable WHT (27.5%)", value: f["998"],
-      tip: "Foreign WHT credited against Austrian KeSt, capped at 15% of gross per DBA. Excess shown below. E1kv row 998." },
-    { label: "KeSt Due", value: result.tax_due, tone: "neg",
-      tip: "Final Austrian KeSt: 27.5% securities + 25% bank interest, minus foreign tax credit. Declare via FinanzOnline." },
-  ];
-
-  const mapping = [
-    ["994", "Auslaend. Substanzgewinne Aktien/ETF/Anleihen (27,5%)", f["994"]],
-    ["892", "Realisierte Verluste (27,5%)", f["892"]],
-    ["857", "Eink. aus nicht verbrieften Derivaten (§27a Abs. 2 — Tarif)", f["857"]],
-    ["863", "Auslandsdividenden + Anleihezinsen (§27 Abs. 2, 27,5%)", f["863"]],
-    ["861", "Auslaend. Sparbuch-/Bankzinsen (25%)", f["861"]],
-    ["998", "Anrechenbare ausl. Quellensteuer (27,5%)", f["998"]],
-    ["901", "Anrechenbare ausl. Quellensteuer (25%)", f["901"]],
-  ];
-
-  const grossKest27 = result.taxable_27 * 0.275;
-  const grossKest25 = result.taxable_25 * 0.25;
+  const year = result.tax_year ? String(result.tax_year) : "unknown year";
+  const option = result.regular_option;
+  const unpriced = result.tariff_income > 0 && result.tariff_tax === null;
 
   return (
     <div className="view">
-      <span className="eyebrow">Austria E1kv Digital Tax Report</span>
-      <h1 className="page-title">Capital Gains Tax Dashboard</h1>
-      <p className="subtitle">
-        Stocks, options, dividends and interest mapped into the Austrian E1kv form with EUR conversion,
-        gain/loss separation, and the 25% / 27.5% basket split required by §27a EStG.
-      </p>
+      <span className="eyebrow">Austria E1kv · {year}</span>
+      <h1 className="page-title">Your capital income tax</h1>
 
-      <div className="grid grid--3" style={{ marginTop: 16 }}>
-        {cards.map((c) => (
-          <StatCard key={c.label} label={c.label} value={eur(c.value)} tone={c.tone} tip={c.tip} pulseKey={c.value} />
-        ))}
+      <div className="grid grid--3" style={{ marginTop: 12 }}>
+        <StatCard label={unpriced ? "Tax due, options excluded" : "Total tax due"} value={eur(result.total_due)} tone={result.total_due > 0 ? "neg" : undefined}
+          pulseKey={result.total_due}
+          sub={result.below_threshold ? "Within the EUR 22 exemption" : "After foreign tax credit"} />
+        <StatCard label="At special rates" value={eur(result.tax_due)} pulseKey={result.tax_due}
+          sub="27.5% on securities, 25% on cash interest" />
+        <StatCard label="Options at your tariff" pulseKey={result.tariff_tax ?? -1}
+          value={result.tariff_tax === null ? (unpriced ? "Not priced" : eur(0)) : eur(result.tariff_tax)}
+          sub={unpriced ? `Enter your other income to price ${eur(result.tariff_income)}` : `On ${eur(Math.max(0, result.tariff_income))}`} />
       </div>
 
-      {result.excess_wht > 0 && (
-        <Notice kind="warn">
-          {eur(result.excess_wht)} of foreign withholding tax exceeds the 15% DBA cap or the Austrian tax actually
-          owed. Austria cannot credit this excess (§46 EStG) — reclaim it from the source country (e.g. IRS Form 1040-NR
-          for US withholding above 15%).
-        </Notice>
-      )}
-      {(result.bond_interest_total !== 0 || result.bank_interest_total !== 0) && (
-        <Notice kind="info">
-          Bond and bank interest WHT is capped at 15% per income type. Most DBA treaties (US, DE, most EU) cap interest
-          WHT at 0–10% — verify the treaty for the issuer/bank country and reclaim any over-withheld amount.
+      <Readiness checks={result.checks} />
+
+      {option?.recommended && (
+        <Notice kind="ok">
+          Regelbesteuerung (KZ 189) would save {eur(option.saving)}: taxing all special-rate income at your tariff costs{" "}
+          {eur(option.regular_tax)} instead of {eur(option.special_tax)}. A sole-earner or child credit of your partner can
+          change this; check before choosing it.
         </Notice>
       )}
       {result.excluded_isins.length > 0 && (
-        <Notice kind="ok">Pre-2011 Altbestand excluded from KeSt calculation: {result.excluded_isins.join(", ")}</Notice>
+        <Notice kind="ok">Pre-2011 Altbestand left out: {result.excluded_isins.join(", ")}</Notice>
       )}
 
-      <div className="pill-row" style={{ marginTop: 12 }}>
-        <Pill tip="Sum of taxable income in the 27.5% basket: stock + derivative gains + dividends + bond interest, minus losses. Floored at zero.">
-          27.5% basket: {eur(result.taxable_27)}
-        </Pill>
-        <Pill tip="Bank/savings deposit interest only. Cannot be offset against securities losses (§27a Abs. 2 EStG).">
-          25% basket: {eur(result.taxable_25)}
-        </Pill>
-        <Pill>
-          {includeFees ? "Fees: included in basis" : "Fees: excluded (§20 Abs. 2 EStG)"}
-        </Pill>
-      </div>
-
-      <div className="grid grid--2" style={{ marginTop: 16 }}>
+      <div className="grid grid--2" style={{ marginTop: 12 }}>
         <Card>
-          <div className="chart-card__title">E1kv Field Mapping</div>
-          <DataTable
-            columns={["E1kv Field", "Meaning", "Amount EUR"]}
-            rows={mapping.map(([fld, mean, amt]) => ({ "E1kv Field": fld as string, Meaning: mean as string, "Amount EUR": amt as number }))}
-          />
+          <h2 className="card-title">Copy into FinanzOnline</h2>
+          <table className="kz-table">
+            <tbody>
+              {FIELDS.map(([kz, german, english]) => {
+                const value = result.e1kv_fields[kz] ?? 0;
+                return (
+                  <tr key={kz} className={value === 0 ? "is-empty" : ""}>
+                    <td><span className="kz">{kz}</span></td>
+                    <td>{german}<div className="statcard__sub">{english}</div></td>
+                    <td className="mono kz-table__value">{value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td>
+                    <td>{value !== 0 && <CopyValue value={value} />}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <a href={exportUrl("e1kv", result.calcKey)}><Button variant="primary">Download E1kv CSV</Button></a>
         </Card>
         <ChartCard
-          title="Category P/L"
+          title="Result by category (EUR)"
+          height={420}
           build={(t) => {
-            const entries = Object.entries(result.category_totals);
+            const entries = Object.entries(result.category_totals).reverse();
             return {
-              tooltip: { trigger: "axis", ...baseTooltip(t) },
-              grid: { left: 8, right: 16, top: 16, bottom: 24, containLabel: true },
-              xAxis: { type: "category", data: entries.map(([k]) => k), ...baseAxis(t) },
-              yAxis: { type: "value", ...baseAxis(t) },
+              tooltip: { trigger: "axis", axisPointer: { type: "shadow" }, ...baseTooltip(t) },
+              grid: { left: 8, right: 24, top: 8, bottom: 8, containLabel: true },
+              xAxis: { type: "value", ...baseAxis(t) },
+              yAxis: { type: "category", data: entries.map(([k]) => k), ...baseAxis(t), splitLine: { show: false } },
               series: [
                 {
                   type: "bar",
-                  data: entries.map(([, v]) => ({ value: v, itemStyle: { color: v >= 0 ? t.positive : t.danger } })),
-                  itemStyle: { borderRadius: [4, 4, 0, 0] },
+                  barMaxWidth: 22,
+                  data: entries.map(([, v]) => ({
+                    value: v,
+                    itemStyle: { color: v >= 0 ? t.positive : t.danger, borderRadius: v >= 0 ? [0, 4, 4, 0] : [4, 0, 0, 4] },
+                  })),
                 },
               ],
             };
@@ -108,48 +133,43 @@ export function ExecutiveSummary({ result, includeFees }: { result: CalcResult; 
         />
       </div>
 
-      <div style={{ marginTop: 12 }}>
-        <a href={exportUrl("e1kv", result.calcKey)}>
-          <Button variant="primary">Download E1kv CSV</Button>
-        </a>
-      </div>
-
-      <hr className="hr" />
-
-      <Disclosure title={`KeSt Calculation Breakdown — Tax Year ${year}`}>
-        <SectionLabel>27.5% basket — stocks, derivatives, dividends, bond interest</SectionLabel>
-        <div className="grid grid--3">
-          <StatCard label="Taxable" value={eur(result.taxable_27)} />
-          <StatCard label="Gross KeSt (×27.5%)" value={eur(grossKest27)} />
-          <StatCard label="WHT credit used" value={`−${eur(result.foreign_tax_credit_27)}`} />
+      <Disclosure title="How the tax was calculated">
+        <table className="kz-table">
+          <thead>
+            <tr><th>Pot</th><th>Taxable</th><th>Foreign tax credited</th><th>Tax</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>27.5% · securities, funds, dividends</td>
+              <td className="mono">{eur(result.taxable_27)}</td>
+              <td className="mono">{eur(result.foreign_tax_credit_27)}</td>
+              <td className="mono" rowSpan={2}>{eur(result.tax_due)}</td>
+            </tr>
+            <tr>
+              <td>25% · interest on cash</td>
+              <td className="mono">{eur(result.taxable_25)}</td>
+              <td className="mono">{eur(result.foreign_tax_credit_25)}</td>
+            </tr>
+            <tr>
+              <td>Tariff · options</td>
+              <td className="mono">{eur(Math.max(0, result.tariff_income))}</td>
+              <td className="mono">—</td>
+              <td className="mono">{result.tariff_tax === null ? "not priced" : eur(result.tariff_tax)}</td>
+            </tr>
+          </tbody>
+        </table>
+        <div className="pill-row" style={{ marginTop: 12 }}>
+          <Pill>{includeFees ? "Share fees: deducted (business account)" : "Share fees: not deducted (§20 Abs. 2 EStG)"}</Pill>
+          <Pill>Option fees: deducted</Pill>
+          {result.unused_loss > 0 && <Pill>Unused losses: {eur(result.unused_loss)}</Pill>}
+          {result.wht_above_cap > 0 && <Pill>Reclaim abroad: {eur(result.wht_above_cap)}</Pill>}
+          {result.wht_lost_to_offset > 0 && <Pill>Credit lost to losses: {eur(result.wht_lost_to_offset)}</Pill>}
         </div>
-        <SectionLabel>25% basket — bank/savings deposit interest</SectionLabel>
-        <div className="grid grid--3">
-          <StatCard label="Taxable" value={eur(result.taxable_25)} />
-          <StatCard label="Gross KeSt (×25%)" value={eur(grossKest25)} />
-          <StatCard label="WHT credit used" value={`−${eur(result.foreign_tax_credit_25)}`} />
-        </div>
-        <SectionLabel>Total</SectionLabel>
-        <div className="grid grid--2">
-          <StatCard label="Total KeSt Due" value={eur(result.tax_due)} tone="neg" />
-          <StatCard label="Non-creditable WHT" value={eur(result.excess_wht)} />
-        </div>
-        <Notice kind="info">
-          Securities acquired before 1 Jan 2011 (derivatives / interest-bearing: 31 Mar 2012) are grandfathered under
-          §124b Z 185 EStG — use the Altbestand selector above. ETF/Fund rows (incl. ausschüttungsgleiche Erträge, KZ 937)
-          are not auto-calculated — see the Manual ETF/Fund Queue.
-        </Notice>
+        <p className="subtitle" style={{ marginTop: 12 }}>
+          The three pots never offset each other (§27 Abs. 8 EStG). Losses first reduce income without foreign tax, so as
+          much of the foreign tax credit as possible survives.
+        </p>
       </Disclosure>
-
-      {result.manual_processing.length > 0 && (
-        <>
-          <Notice kind="warn">
-            ETF/FUND rows detected — Austrian fund taxation (incl. ausschüttungsgleiche Erträge KZ 937, Meldefonds vs.
-            Schwarze Fonds) requires per-fund OeKB review and is NOT included in the automatic KeSt calculation above.
-          </Notice>
-          <DataTable columns={result.manual_columns} rows={result.manual_processing} />
-        </>
-      )}
     </div>
   );
 }

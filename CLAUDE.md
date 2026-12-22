@@ -2,7 +2,7 @@
 
 ## Project Purpose
 
-Web dashboard that ingests brokerage statement data, calculates Austrian capital gains tax (KESt — 27.5% securities basket, 25% bank-deposit basket), and maps results to E1kv form Kennzahlen using the codes from the official BMF E1kv 2025 form (version 27.06.2025). Supports IBKR Flex Query XML today; adding a new broker requires only one new file and two lines in the registry.
+Web dashboard that ingests brokerage statement data, calculates Austrian tax on capital income (27.5% securities pot, 25% bank-interest pot, personal tariff for options), and maps results to E1kv form Kennzahlen using the codes from the official BMF E1kv 2025 form (version 27.06.2025). Supports IBKR Flex Query XML today; adding a new broker requires only one new file and two lines in the registry.
 
 The UI is a **React + TypeScript** app (Apex Design Language — see `Design.md`) talking to a thin **FastAPI** backend that wraps the frozen Python tax engine. The legacy Streamlit UI (`app.py` + `styles.py`) was retired in this migration.
 
@@ -18,9 +18,12 @@ Broker Statement (any format)
   models.ParsedData     canonical data contract
         ↓
   tax_engine.TaxAggregator
-        ├── CapitalGainsProcessor   stocks, moving-average cost basis, gain/loss split
-        ├── DerivativeProcessor     options / FOP / warrants, gain/loss split
-        └── _cash_income            dividends, bond interest, bank interest, withholding
+        ├── DerivativeProcessor     options / FOP, FIFO legs, premium transfer into shares
+        ├── CapitalGainsProcessor   stocks/ETFs per ISIN, moving average, splits, fund reports
+        ├── _cash_rows              dividends, bond interest, bank interest, withholding, fees
+        ├── _Ledger + _compute_tax  the ONLY place the tax is computed
+        └── _checks                 everything that blocks filing
+        (simulate_e1kv + E1KV_FORM: tax on a form filled in by hand)
         ↓
   models.TaxResult
         ↓
@@ -33,7 +36,7 @@ The canonical boundary is `models.ParsedData`. Any broker parser must produce th
 
 ### Two-tier split (since the Apex UI migration)
 
-The Python side (`models.py`, `parsers/`, `tax_engine.py`, `currency_provider.py`) is a **frozen library** — the single source of truth for all tax/E1kv logic. `backend/` is a thin FastAPI layer that only parses → serializes; it must add **no** tax logic (no E1kv mapping, no rate math). `frontend/` is a Vite + React + TypeScript app implementing the **Apex Design Language** (`Design.md`): `color-mix()` token theme, live light/dark/system + accent switcher, ECharts.
+The Python side (`models.py`, `parsers/`, `tax_engine.py`, `tax_tables.py`, `currency_provider.py`) is the **engine library** — the single source of truth for all tax/E1kv logic. `backend/` is a thin FastAPI layer that only parses → serializes; it must add **no** tax logic (no E1kv mapping, no rate math). `frontend/` is a Vite + React + TypeScript app implementing the **Apex Design Language** (`Design.md`): `color-mix()` token theme, live light/dark/system + accent switcher, ECharts.
 
 See **Design.md** for the binding visual contract (tokens, type/radius/motion scales, component specs). Its anti-patterns are hard rules: no hardcoded hex in a component, no `font-weight < 700` for UI text, no radius outside `{18,14,12,10,8,6}`, and **never** pass `var(--x)` strings into an ECharts canvas — resolve them with `cssVar()` (see `frontend/src/theme/chartTheme.ts`).
 
@@ -46,14 +49,17 @@ See **Design.md** for the binding visual contract (tokens, type/radius/motion sc
 | `models.py` | `ParsedData`, `TaxResult`, column constants | stdlib, pandas |
 | `parsers/__init__.py` | `BROKER_REGISTRY`, `BROKER_SAMPLES`, `get_parser()` | `models`, `.ibkr_flex` |
 | `parsers/ibkr_flex.py` | IBKR Flex XML → `ParsedData`; owns `SAMPLE_XML`; reads `Trade`, `CashTransaction`, `CorporateAction` nodes; splits PIL into its own bucket | `models`, stdlib, pandas |
-| `tax_engine.py` | `ParsedData` → `TaxResult`; broker-agnostic | `models`, `currency_provider` |
+| `tax_engine.py` | `ParsedData` → `TaxResult`; broker-agnostic; E1kv form metadata and simulator | `models`, `currency_provider`, `tax_tables` |
+| `tax_tables.py` | Statutory figures only: income-tax tariff per year, exemptions, treaty withholding rates | stdlib |
 | `currency_provider.py` | EUR conversion, ECB cache | stdlib only |
-| `backend/main.py` | FastAPI: `/api/brokers`, `/api/parse`, `/api/calculate`, `/api/export/{kind}`; in-memory md5 two-step cache (parse keyed by content hash, calc keyed additionally by options) | `parsers`, `tax_engine`, `currency_provider`, `models`, `.serialize`, `fastapi` |
-| `backend/serialize.py` | DataFrame/dataclass → JSON; `parsed_summary`, `result_to_json`, and the `performance` block (1:1 port of the old `_perf_data`). No tax logic | `models`, pandas |
+| `backend/main.py` | FastAPI: `/api/brokers`, `/api/parse` (statement + earlier years), `/api/calculate`, `/api/plan`, `/api/simulate`, `/api/e1kv-form`, `/api/export/{kind}`; bounded in-memory md5 two-step cache (parse keyed by content hash, calc keyed additionally by options) | `parsers`, `tax_engine`, `currency_provider`, `models`, `.serialize`, `fastapi` |
+| `backend/serialize.py` | DataFrame/dataclass → JSON; `parsed_summary`, `result_to_json`, and the `performance` block (its tax figures are read off the engine's running pot). No tax logic | `models`, pandas |
 | `frontend/src/theme/` | `tokens.css` (Design.md §3.2 verbatim + globals), `ThemeProvider.tsx`, `onAccent.ts`, `chartTheme.ts` | — |
 | `frontend/src/components/` | Apex primitives: `AppShell` (+LogoBadge/ThemePopover/SegmentedControl), `primitives.tsx`, `Chart.tsx` (ECharts), `icons.tsx` | theme |
-| `frontend/src/views/` | `Controls`, `ExecutiveSummary`, `AuditTrail`, `Performance` | components, api |
+| `frontend/src/views/` | `Controls`, `Adjustments`, `ExecutiveSummary`, `Simulator`, `Planner`, `Funds`, `AuditTrail`, `Performance`, `TaxPot` | components, api |
 | `frontend/src/api/client.ts` | typed fetch wrapper + result types | — |
+| `frontend/src/api/amounts.ts` | Reads `1.234,56` and `1,234.56`; formats for FinanzOnline | — |
+| `accuracy_test.py` | Golden cases worked out by hand from the cited rule, plus 300 random years against a second implementation | `parsers`, `tax_engine`, `tax_tables` |
 | `smoke_test.py` | Engine verification with structural and directional value assertions | `parsers`, `tax_engine` |
 
 > `app.py` + `styles.py` (Streamlit) were **removed** in the Apex migration. Do not recreate a Python UI; the frontend owns all rendering.
@@ -87,15 +93,26 @@ class ParsedData:
     cash_other: pd.DataFrame     # CASH_COLUMNS, everything else
     all_trades: pd.DataFrame     # TRADE_COLUMNS, unfiltered
     all_cash: pd.DataFrame       # CASH_COLUMNS, unfiltered
+    pil_payments: pd.DataFrame   # payments in lieu, SYEP and stock-lending income
+    expenses: pd.DataFrame       # broker/ADR fees, accrued interest paid — shown, never deducted
+    prior_year_adjustments: pd.DataFrame  # booked now, dated last year — left out
+    corporate_actions: pd.DataFrame
+    open_positions: pd.DataFrame # OPEN_POSITION_COLUMNS, for reconciliation and the planner
+    base_currency: str
+    notes: list[dict]            # parser warnings, shown in the filing checks
 ```
+
+Every cash row lands in **exactly one** bucket. The broker's `type` decides; the description is consulted only for withholding rows and rows without a type.
 
 Interest is split at the parser layer because the two flows fall into different KESt baskets — bond coupons stay in the 27.5% basket, bank-deposit interest is taxed at 25% and cannot be offset against securities losses (§27a Abs. 2 EStG).
 
 **`TRADE_COLUMNS`** (defined in `models.py`):
-`date`, `datetime`, `currency`, `fxRateToBase`, `assetCategory`, `symbol`, `description`, `isin`, `quantity`, `tradePrice`, `proceeds`, `ibCommission`, `openCloseIndicator`, `cost`, `fifoPnlRealized`, `buySell`
+`date`, `datetime`, `currency`, `fxRateToBase`, `assetCategory`, `symbol`, `description`, `isin`, `quantity`, `tradePrice`, `proceeds`, `ibCommission`, `openCloseIndicator`, `cost`, `fifoPnlRealized`, `buySell`, `settleDate`, `isFund`, `closeReason` (`ASSIGNED`/`EXERCISED`/`EXPIRED`), `underlying`, `putCall`, `strike`
+
+`fxRateToBase` always means source currency → **EUR**. A parser for a non-EUR account must convert it, or pass `0.0` so the row is flagged.
 
 **`CASH_COLUMNS`** (defined in `models.py`):
-`date`, `datetime`, `currency`, `fxRateToBase`, `symbol`, `description`, `isin`, `amount`, `type`, `tax`
+`date`, `datetime`, `currency`, `fxRateToBase`, `symbol`, `description`, `isin`, `amount`, `type`, `tax`, `kind` (`income`/`wht`/`expense`), `sourceCountry`, `isFund`, `reportDate`
 
 Missing optional fields should be `None` / `0.0` — never raise on missing input.
 
@@ -127,13 +144,7 @@ The UI populates its broker `selectbox` directly from `BROKER_REGISTRY.keys()`. 
 
 ## Tax Engine Constants
 
-Defined at module level in `tax_engine.py`:
-
-```python
-KEST_RATE       = 0.275   # 27.5% securities basket (§27a Abs. 1 EStG)
-KEST_RATE_BANK  = 0.25    # 25% bank-deposit-interest basket (§27a Abs. 2 EStG)
-DBA_DIVIDEND_CAP = 0.15   # Foreign WHT credit cap per Austrian DBA treaties
-```
+`tax_engine.py`: `KEST_RATE = 0.275`, `KEST_RATE_BANK = 0.25`, `DBA_DIVIDEND_CAP = 0.15` (outer bound for countries without an entry). Tariff brackets, the EUR 22 exemption, the EUR 730 Veranlagungsfreibetrag and treaty rates per country live in `tax_tables.py`. **Add each new tariff year there** and check it against the official worked example in `accuracy_test.py`.
 
 E1kv Kennzahl mapping — verified against the official **BMF E1kv 2025** form (`https://www.bmf.gv.at/`, version 27.06.2025). All values are foreign-broker (IBKR is a foreign depot from Austria's perspective).
 
@@ -141,40 +152,36 @@ E1kv Kennzahl mapping — verified against the official **BMF E1kv 2025** form (
 |---|---|---|---|
 | `"994"` | Foreign stock / ETF / bond realized gains (*ausländische Substanzgewinne*) | 27.5% | Moving-average realization (§27 Abs. 3 EStG), form section 1.3.2. Domestic equivalent is KZ 981 — not used for foreign-broker accounts. |
 | `"892"` | Foreign stock/ETF/bond realized losses (*ausländische Substanzverluste*, §27 Abs 3) | 27.5% | Form section 1.3.2. Stocks/ETFs/bonds only. Derivative losses do NOT land here. |
-| `"857"` | Non-securitised derivatives without freiwilliger Steuerabzug — gains AND losses NET signed (§27a Abs. 2, form section **1.1.2**) | **General tariff** | Taxed at the user's marginal progressive rate, NOT 27.5% — the engine's 27.5% basket figure is an estimate (it cannot compute a tariff rate). Single net field (no gains/losses split). Securitised derivatives (WAR/IOPT) and non-securitised derivatives *with* freiwilliger Steuerabzug belong in KZ 982/995/895/896 and are routed to the manual queue. |
+| `"857"` | Non-securitised derivatives without freiwilliger Steuerabzug, gains and losses NET signed (§27a Abs. 2, form section **1.1.2**) | **General tariff** | Own pot. Never netted with the 27.5% pot in either direction (§27 Abs. 8 Z 3). Priced with `income_tax()` once the person's other income is known, otherwise `tariff_tax = None` and a critical check. Commissions are deductible. Securitised derivatives (WAR/IOPT) belong in KZ 995/896 and go to the manual queue. |
 | `"863"` | Foreign dividends AND bond coupon interest (*Auslandsdividenden* + *Zinserträge aus Wertpapieren*, §27 Abs. 2, form section 1.3.1) | 27.5% | Gross income. There is **no KZ 409** on the form — bond coupons share KZ 863 with dividends. The engine keeps an internal dividend/bond split only for the per-income-type WHT cap. |
+| `"898"` / `"937"` | Fund distributions / deemed distributions (§186 InvFG, form section 1.3.4) | 27.5% | ETFs only. 937 needs the OeKB figures entered as `FundReport`; without them the result carries a critical check. |
 | `"861"` | Foreign bank deposit interest (§27a Abs. 1 Z 1, form section 1.2.1) | **25%** | Cannot be offset against securities losses |
-| `"998"` | Creditable foreign WHT, 27.5% basket | — | Capped at 15% of gross **per income type** — dividends and bond interest each get their own 15% cap; cross-subsidy between the two pools is not allowed. |
+| `"998"` | Creditable foreign WHT, 27.5% basket | — | Capped **per payer (ISIN) and income type** at the treaty rate of the source country, then reduced for income consumed by losses (E1kv note 22). |
 | `"901"` | Creditable foreign WHT, 25% basket | — | Rare (bank-deposit WHT) |
 
 `PRE-2011 EXEMPT` is an internal audit-only marker — rows tagged this way are excluded from every Kennzahl (see Altbestand section below).
 
-Funds (`FUND`) and any unrecognised asset categories are routed to `manual_processing` — Austrian fund tax rules require per-fund inspection. Accumulating ETFs additionally require **ausschüttungsgleiche Erträge** (KZ 937, 27.5%) reporting which the engine does not auto-calculate.
+Mutual funds (`FUND`) and any unrecognised asset categories are routed to `manual_processing`. ETFs arrive as `STK` with `isFund = True` and are calculated.
 
-### Two-Basket Calculation
-
-```python
-basket_27 = stock_gain + stock_loss + deriv_gain + deriv_loss + dividend_total + bond_interest_total
-basket_25 = bank_interest_total
-taxable_27 = max(0.0, basket_27)
-taxable_25 = max(0.0, basket_25)            # bank-interest losses are siloed
-tax_due = max(0.0, taxable_27 * KEST_RATE      - credit_27) \
-        + max(0.0, taxable_25 * KEST_RATE_BANK - credit_25)
-```
-
-Within each basket: gains net against losses in the same calendar year. Across baskets: no netting. Across years: no carry-forward in the private-investor sphere.
-
-### Foreign Withholding Tax Credit Cap
-
-Under most Austrian DBA treaties (Austria–USA Art. 10, etc.), the maximum creditable foreign dividend withholding is **15% of the gross income**. The cap is applied **per income type** — dividends and bond coupons each get their own 15% headroom. Pooling them would let unused dividend-cap room over-credit bond WHT that Austria will not actually allow. Higher source-country withholding (e.g. 30% with no W-8BEN, or 25% on bond coupons with no DBA relief) is capped and the excess is surfaced via `TaxResult.excess_wht`.
+### Three pots
 
 ```python
-cap_div            = max(0.0, dividend_total)      * DBA_DIVIDEND_CAP
-cap_bond           = max(0.0, bond_interest_total) * DBA_DIVIDEND_CAP
-creditable_wht_27  = min(abs(dividend_wht), cap_div) + min(abs(bond_wht), cap_bond)
+pot_27     = stock_gain + stock_loss + dividends + bond_interest + fund_income
+pot_25     = bank_interest            # losses never reach it (§27 Abs. 8 Z 1)
+pot_tariff = deriv_gain + deriv_loss  # never netted with pot_27 (§27 Abs. 8 Z 3)
+tax_due    = max(0, pot_27) * 0.275 - credit_27  +  max(0, pot_25) * 0.25 - credit_25
+total_due  = tax_due + (income tax with pot_tariff − income tax without it)
 ```
 
-`TaxResult.excess_wht` aggregates: (a) the amount above the DBA cap, (b) the amount above the Austrian tax actually owed in each basket. Per §46 EStG this excess cannot be carried forward — the user must reclaim it from the source country (e.g. IRS Form 1040-NR for US WHT above 15%).
+No pot carries a loss into another year. Capital income of up to EUR 22 a year is untaxed (§39 Abs. 1). Losses are set against income without foreign tax first, so as much credit as possible survives (E1kv note 19). `_compute_tax(_Ledger)` is the single implementation; the result, the running tax pot and the planner all call it.
+
+### Foreign withholding tax credit
+
+Per payer: `min(max(0, net tax paid), gross × treaty rate)`. The rate comes from `tax_tables.treaty_cap(kind, country)`; the country from the broker's `- XX TAX` text, else the ISIN prefix. A net refund is never a credit. The rest is split into `wht_above_cap` (reclaim abroad) and `wht_lost_to_offset` (gone); `excess_wht` is their sum.
+
+### Cost basis across years
+
+`TaxAggregator.run(parsed, history=[...])` takes earlier **single-year** statements. They supply purchases and open option legs only; nothing in them enters this year's figures. Shares sold without a known purchase use the broker's cost (warning) or zero cost (critical check). `opening_positions` lets the person enter quantity and average cost by hand. `splits` applies only splits the person confirmed.
 
 ### Pre-2011 Grandfathering (§ 124b Z 185 EStG)
 
@@ -198,30 +205,15 @@ Austrian private account rules (**§ 20 Abs. 2 EStG**) prohibit deduction of bro
 - `include_fees=False`: commission is never added to cost basis on BUY, and never subtracted from proceeds on SELL → taxable gain = gross price difference only.
 - `include_fees=True`: commission is added to cost basis on BUY and subtracted from proceeds on SELL (previous behaviour).
 
-**Derivative P/L effect:**
-- Primary path (`fifoPnlRealized ≠ 0`): IBKR embeds commission in this figure. Fee-excluded mode strips the closing-leg commission: `pnl_original = fifo_pnl - commission`.
-- Fallback path (`fifoPnlRealized = 0`, close indicator): fee-excluded mode uses `proceeds` alone; fee-included uses `proceeds + commission`.
+**Derivatives:** the ban covers special-rate income only (§20 Abs. 2, §27a Abs. 4 Z 2), so option commissions are deducted by default (`deduct_derivative_fees=True`). When an option is exercised, its premium moves into the shares **without** the commission.
 
 **Audit column `commission_eur` is always the actual fee** regardless of the toggle — the user can always see what the broker charged.
 
-### Derivative P/L — open vs close
+### Derivative P/L
 
-`DerivativeProcessor` uses `fifoPnlRealized` as the primary P/L source:
-
-```python
-fifo_pnl = float(trade["fifoPnlRealized"])
-open_close = str(trade.get("openCloseIndicator", "")).upper()
-if fifo_pnl != 0.0:
-    pnl_original = fifo_pnl if self.include_fees else fifo_pnl - commission
-elif "C" in open_close:
-    pnl_original = proceeds + commission if self.include_fees else proceeds
-else:
-    pnl_original = 0.0
-```
-
-- Non-zero `fifoPnlRealized` → always use it (strip commission back out when fees excluded).
-- Zero + close indicator → fallback; exclude commission when fees excluded.
-- Zero + open indicator → `0.0` (nothing realized on opening leg).
+- Opening and closing legs are matched FIFO per contract; each leg is converted at its own day's rate. Premium of written options is taxed when the position ends, not when it is received.
+- Exercise or assignment with a matching share booking: no option income; the premium changes the cost or proceeds of the shares (EStR Rz 6176). Without a matching booking: cash settlement, with a warning.
+- Closing leg without an opening leg: `fifoPnlRealized`, else the closing cash flow with a critical check.
 
 **Never use `float_value or fallback`** for numeric P/L — `0.0` is falsy in Python and would replace a legitimate break-even result with the fallback.
 
@@ -233,10 +225,10 @@ else:
 
 1. EUR base → rate 1.0
 2. ECB cache exact date match
-3. Fetch from ECB API (90-day window, 8s timeout)
-4. Nearest prior business day in cache
+3. Fetch from the ECB (90-day file for recent dates, full history otherwise)
+4. Nearest prior business day in cache, at most 6 days back — a longer gap is missing data, not a holiday
 5. IBKR `fxRateToBase` fallback
-6. 1.0 with source `"Missing FX rate fallback"` — never crashes
+6. 1.0 with source `"Missing FX rate fallback"` — never crashes, always raises a critical check
 
 Cache lives at `.cache/ecb_rates.json` (gitignored). Every converted value carries a `FxRate` record for the audit trail.
 
@@ -261,12 +253,14 @@ Cache lives at `.cache/ecb_rates.json` (gitignored). Every converted value carri
 - Empty DataFrames are valid input — every processor returns `(0.0, 0.0, empty_df)` gracefully.
 - Network failures are non-fatal — ECB fetch wrapped in try/except; app works fully offline.
 - Validate only at system boundaries (XML upload, ECB API response).
+- Dates are the exception: an ambiguous format such as `04/03/2025` is refused (HTTP 422). Guessing would pick a wrong rate or year.
+- Anything the engine cannot decide becomes an entry in `TaxResult.checks`, never a silent assumption.
 
 ---
 
 ## UI / Styling
 
-> **Current UI is the React frontend** (`frontend/`), styled by the **Apex Design Language** — `Design.md` is the binding contract. There are no hardcoded category hex colors; every surface derives from the user's `--accent` via `color-mix()`, and semantic values use `--positive` / `--danger`. The three views (Executive Summary, Detailed Audit Trail, Performance) live in `frontend/src/views/`; charts are ECharts (`Chart.tsx` + `chartTheme.ts`), not Altair.
+> **Current UI is the React frontend** (`frontend/`), styled by the **Apex Design Language** — `Design.md` is the binding contract. There are no hardcoded category hex colors; every surface derives from the user's `--accent` via `color-mix()`, and semantic values use `--positive` / `--danger`. The views live in `frontend/src/views/`; charts are ECharts (`Chart.tsx` + `chartTheme.ts`), not Altair.
 >
 > **The subsections below (Streamlit/Altair specifics) are historical** — they describe the retired `app.py` + `styles.py` UI and are kept only as a record of the prior behavior the React app reached parity with. Do not implement against them.
 
@@ -374,7 +368,7 @@ No CSS framework, no CSS-in-JS — plain CSS custom properties only (Design.md �
 
 ## Running Locally
 
-Two processes. **Backend** (FastAPI, from the repo root so the frozen library's absolute imports resolve):
+Two processes. **Backend** (FastAPI, from the repo root so the engine's absolute imports resolve):
 
 ```powershell
 .\venv\Scripts\Activate.ps1
@@ -390,7 +384,7 @@ npm run dev --prefix frontend   # http://localhost:5173
 
 Type-check + production build: `npm run build --prefix frontend`.
 
-Smoke test (engine only, no server): `python smoke_test.py`.
+Tests (engine only, no server, offline): `python smoke_test.py` and `python accuracy_test.py`. Run both after every engine change.
 
 ---
 
@@ -408,17 +402,20 @@ Smoke test (engine only, no server): `python smoke_test.py`.
 - Do not use Python `or` for numeric fallback logic (`0.0 or fallback` silently replaces legitimate zero values — use an explicit `if value != 0.0` check instead).
 - Do not silently discard trades with unrecognised `assetCategory` — route them to the manual queue.
 - Do not include `DIV`/`INT` audit rows in trading performance calculations — filter to `STK`/`OPT` only.
-- Do not hardcode commissions into the taxable gain calculation — always route through the `include_fees` flag on `TaxAggregator` / the processors. Default must be `False` (Austrian § 20 Abs. 2 EStG).
+- Do not hardcode commissions into the taxable gain calculation — always route through the `include_fees` flag on `TaxAggregator` / the processors. Default must be `False` (Austrian § 20 Abs. 2 EStG). Option commissions are the exception: they are deductible.
 - Do not lump bank-deposit interest into the 27.5% basket. Bank interest is taxed at 25% (§27a Abs. 2 EStG) and cannot be offset against securities losses. The parser must classify "Credit Interest" / "Debit Interest" / "Broker Interest" into `ParsedData.bank_interest`, separate from `bond_interest`.
 - Do not net gains against losses before emitting Kennzahlen. KZ 994 (gains) and KZ 892 (losses) must be reported separately so the Finanzamt can verify Verlustausgleich.
 - Do not silently discard non-creditable foreign WHT. Surface it via `TaxResult.excess_wht` so the user can reclaim from the source country.
 - Do not route non-securitised derivative gains to KZ 981. KZ 981 is for *inländische* (domestic) substance gains only. Foreign-broker option/futures gains belong in **KZ 857** (`Einkünfte aus nicht verbrieften Derivaten`).
 - Bond coupon interest (*Zinserträge aus Wertpapieren*, §27 Abs. 2) belongs in **KZ 863** alongside dividends — the BMF E1kv 2025 form lists both under section 1.3.1. There is **no KZ 409** on the form; do not emit it. (The parser still splits `bond_interest` from `bank_interest` because they fall into different baskets — 27.5% vs 25% — but on the E1kv both 863 and dividends share the cell.)
 - Do not auto-file securitised derivatives (WAR, IOPT) as KZ 857. They belong in KZ 995/896 (out of scope) — route them to the manual review queue (`ParsedData.funds`).
-- Do not run the engine over a multi-year statement. §27a EStG forbids cross-year offsets for private investors. Use `years_in_parsed()` and reject when more than one year is present, instructing the user to export one Flex Query per year.
-- Do not pool the foreign WHT cap across dividends and bond interest. The 15% DBA cap is applied per income type; pooling allows illegal cross-subsidy.
-- Do not credit foreign bank-interest WHT at 100%. Apply the same 15% DBA ceiling — most treaties cap interest at 0–10%, so 15% is the conservative outer bound. Excess goes to `TaxResult.excess_wht`.
+- Do not run the engine over a multi-year statement. §27a EStG forbids cross-year offsets for private investors. Use `years_in_parsed()` and reject when more than one year is present, instructing the user to export one Flex Query per year. Earlier years go into `history`, one file per year.
+- Do not pool the foreign WHT cap across dividends and bond interest. The cap applies per payer and income type; pooling allows illegal cross-subsidy, even between two dividend payers.
+- Do not credit foreign bank-interest WHT at 100%. Apply the treaty rate; Ireland (IBKR Ireland's 20%) and Germany are 0%, so nothing is creditable. 15% is the outer bound for countries without an entry. Excess goes to `TaxResult.excess_wht`.
 - Do not route derivative losses into KZ 892. KZ 892 is **Substanzverluste only** (§27 Abs 3 stocks/ETFs/bonds). Non-securitised derivative gains AND losses go into KZ 857 as a signed net (§27a Abs. 2, form section 1.1.2 — taxed at the general tariff, NOT the 27.5% special rate). Do not relabel KZ 857 as §27 Abs 4 / 27.5%; the §27 Abs 4 special-rate derivative cells (982/995/895/896) require securitised instruments or freiwilliger Steuerabzug.
-- Do not file Payment in Lieu rows as Auslandsdividenden. PIL is a securities-lending Surrogat (EStR Rz 6228), not §27 Abs 2 dividend — route it to `ParsedData.pil_payments` for manual review, never into KZ 863.
-- Do not silently drop `CorporateAction` nodes. Surface splits, spin-offs, mergers, name changes via `ParsedData.corporate_actions` → `TaxResult.corporate_actions`. The engine does NOT auto-adjust cost basis.
+- Do not file Payment in Lieu rows as Auslandsdividenden. PIL is a securities-lending Surrogat (EStR Rz 6228), not §27 Abs 2 dividend — route it to `ParsedData.pil_payments`, never into KZ 863. It enters KZ 857 only when the person switches on `lending_to_tariff` (§27a Abs. 2 Z 5 EStG).
+- Do not net derivatives with shares, dividends or bank interest, and do not price them at 27.5%.
+- Do not subtract margin interest, ADR fees or other fees from income. They go to `ParsedData.expenses`.
+- Do not run the average cost per ticker. The key is the ISIN (§27a Abs. 4 Z 3 EStG).
+- Do not silently drop `CorporateAction` nodes. Surface splits, spin-offs, mergers, name changes via `ParsedData.corporate_actions` → `TaxResult.corporate_actions`. The engine never adjusts the cost basis on its own; it applies only splits the person confirmed. Corporate actions in earlier-year files count too.
 - Do not exempt all units of a marked Altbestand ISIN when the user supplies a quantity. Only the entered quantity is exempt; SELLs above that quantity hit the taxable Neubestand pool.

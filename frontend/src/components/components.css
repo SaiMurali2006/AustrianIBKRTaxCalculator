@@ -363,3 +363,67 @@ table.data td.num.neg { color: var(--danger); }
 .grow { flex: 1; min-width: 0; }
 .btn.grow { overflow: hidden; }
 .btn.grow > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ─── Amount fields, Kennzahl badges ─────────────────────────────── */
+.input.amount { text-align: right; min-width: 104px; }
+.input.amount[aria-invalid="true"] { border-color: var(--danger); }
+.input:disabled { opacity: 0.5; cursor: not-allowed; }
+.kz {
+  display: inline-grid; place-items: center; min-width: 42px; padding: 3px 8px;
+  background: var(--accent-soft); color: var(--text); border-radius: var(--r-pill);
+  font-family: var(--mono); font-size: 0.8125rem; font-weight: 800;
+}
+.card-title { font-size: 1rem; font-weight: 900; margin: 0 0 10px; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; margin: 14px 0; }
+.toolbar__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.toolbar .toggle { min-height: 38px; }
+.select--inline { width: auto; padding: 4px 10px; font-size: 0.75rem; border-radius: var(--r-pill); }
+
+/* ─── Kennzahl table ─────────────────────────────────────────────── */
+.kz-table { width: 100%; border-collapse: collapse; font-size: 0.875rem; margin-bottom: 14px; }
+.kz-table th {
+  text-align: left; padding: 6px 8px 6px 0; font-size: 0.6875rem; font-weight: 800;
+  text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted);
+}
+.kz-table td { padding: 8px 8px 8px 0; border-top: 1px solid var(--line-soft); vertical-align: middle; }
+.kz-table .statcard__sub { margin-top: 2px; font-size: 0.75rem; }
+.kz-table__value { text-align: right; white-space: nowrap; }
+.kz-table .is-empty { color: var(--muted); }
+
+/* ─── Filing checks ──────────────────────────────────────────────── */
+.readiness { margin-top: 12px; }
+.checks { list-style: none; margin: 0; padding: 0; }
+.check { display: flex; gap: 10px; padding: 9px 0; font-size: 0.875rem; line-height: 1.45; }
+.check + .check, .checks + .checks { border-top: 1px solid var(--line-soft); }
+.check svg { flex-shrink: 0; margin-top: 2px; color: var(--muted); }
+.check strong { font-weight: 800; }
+.check--critical svg { color: var(--danger); }
+.check--warning svg { color: var(--accent); }
+.check__detail { color: var(--muted); font-size: 0.8125rem; max-width: 80ch; }
+
+/* ─── E1kv simulator ─────────────────────────────────────────────── */
+.sim { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+.sim__result { position: sticky; top: 0; }
+.sheet__head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.sheet__head h2 { font-size: 1rem; font-weight: 900; margin: 0; }
+.sheet__row {
+  display: grid; grid-template-columns: minmax(150px, 1fr) minmax(170px, 210px) minmax(170px, 210px);
+  gap: 12px; align-items: center; padding: 6px 0;
+}
+.sheet__row--head { padding: 0; }
+.sheet__label { font-size: 0.875rem; line-height: 1.35; }
+.kz-cell { display: flex; align-items: center; gap: 8px; }
+.sum-line { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line-soft); font-size: 0.875rem; }
+.sum-line .statcard__sub { margin-top: 2px; font-size: 0.75rem; }
+.sum-line .mono { white-space: nowrap; }
+.sum-line--strong { font-weight: 900; }
+table.data th.num { text-align: right; }
+@media (max-width: 1100px) {
+  .sim { grid-template-columns: 1fr; }
+  .sim__result { position: static; grid-row: 1; }
+}
+@media (max-width: 720px) {
+  .sheet__row { grid-template-columns: 1fr 1fr; }
+  .sheet__label { grid-column: 1 / -1; }
+  .sheet__row--head > :first-child { display: none; }
+}

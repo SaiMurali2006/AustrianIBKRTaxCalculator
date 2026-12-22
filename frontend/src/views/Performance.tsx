@@ -28,10 +28,11 @@ export function Performance({ result }: { result: CalcResult }) {
       <div className="grid grid--2" style={{ marginTop: 16 }}>
         <StatCard label="Total Realized P/L" value={eur(s.total_pnl)} tone={s.total_pnl >= 0 ? "pos" : "neg"} />
         <StatCard label="Total Fees Paid" value={eur(s.total_fees)} />
-        <StatCard label="Estimated KeSt" value={eur(s.est_tax)} tone="neg"
-          tip="Gross gains × 27.5% — ignores loss offsets and credits." />
+        <StatCard label="Tax on these trades" value={eur(s.est_tax)} tone="neg"
+          tip="How far these trades moved your tax pot, after loss offset."
+          sub={result.tariff_income > 0 && result.tariff_tax === null ? "Options not priced: enter your other income" : undefined} />
         <StatCard label="Effective Rate" value={`${(s.effective_rate * 100).toFixed(1)}%`}
-          tip="(Fees + estimated KeSt) ÷ gross gains — total drag on winning trades." />
+          tip="Fees plus tax, divided by gross gains." />
       </div>
 
       <div style={{ marginTop: 16 }}>
@@ -81,7 +82,7 @@ export function Performance({ result }: { result: CalcResult }) {
             series: [
               { name: "Gains", type: "bar", data: p.monthly.map((m) => m.gains), itemStyle: { color: t.positive, borderRadius: [3, 3, 0, 0] } },
               { name: "Fees", type: "bar", data: p.monthly.map((m) => m.fees), itemStyle: { color: t.accentAlt, borderRadius: [3, 3, 0, 0] } },
-              { name: "Est. KeSt", type: "bar", data: p.monthly.map((m) => m.est_tax), itemStyle: { color: t.danger, borderRadius: [3, 3, 0, 0] } },
+              { name: "Tax", type: "bar", data: p.monthly.map((m) => m.est_tax), itemStyle: { color: t.danger, borderRadius: [3, 3, 0, 0] } },
             ],
           })}
         />

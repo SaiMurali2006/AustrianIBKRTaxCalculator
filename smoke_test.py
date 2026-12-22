@@ -90,9 +90,9 @@ def test_dba_cap_and_excess_surfaced():
     synthetic_xml = """<FlexQueryResponse><FlexStatements><FlexStatement>
         <Trades/>
         <CashTransactions>
-            <CashTransaction currency="USD" fxRateToBase="1.0" symbol="XYZ" description="Dividend XYZ"
+            <CashTransaction currency="EUR" fxRateToBase="1" symbol="XYZ" description="Dividend XYZ"
                 isin="US0000000000" dateTime="20260101" amount="100" type="Dividends"/>
-            <CashTransaction currency="USD" fxRateToBase="1.0" symbol="XYZ" description="US withholding tax"
+            <CashTransaction currency="EUR" fxRateToBase="1" symbol="XYZ" description="US withholding tax"
                 isin="US0000000000" dateTime="20260101" amount="-30" type="Withholding Tax"/>
         </CashTransactions>
     </FlexStatement></FlexStatements></FlexQueryResponse>"""
@@ -440,14 +440,15 @@ def test_per_type_wht_cap_does_not_cross_subsidise():
         <CashTransactions>
             <CashTransaction currency="EUR" fxRateToBase="1" symbol="XYZ" description="Dividend XYZ"
                 isin="US0000000000" dateTime="20260101" amount="100" type="Dividends"/>
-            <CashTransaction currency="EUR" fxRateToBase="1" symbol="DE10Y" description="Bond Interest"
-                isin="DE0001102309" dateTime="20260101" amount="100" type="Bond Interest Received"/>
-            <CashTransaction currency="EUR" fxRateToBase="1" symbol="DE10Y" description="Bond WHT"
-                isin="DE0001102309" dateTime="20260101" amount="-25" type="Withholding Tax"/>
+            <CashTransaction currency="EUR" fxRateToBase="1" symbol="EUROBOND" description="Bond Interest"
+                isin="XS0000000009" dateTime="20260101" amount="100" type="Bond Interest Received"/>
+            <CashTransaction currency="EUR" fxRateToBase="1" symbol="EUROBOND" description="Bond WHT"
+                isin="XS0000000009" dateTime="20260101" amount="-25" type="Withholding Tax"/>
         </CashTransactions>
     </FlexStatement></FlexStatements></FlexQueryResponse>"""
     parsed = get_parser("IBKR Flex XML")(synthetic_xml.encode())
     result = TaxAggregator().run(parsed)
+    # XS… names no source country, so the 15% outer bound applies (a German bond would get 0%).
     # Bond cap = 15% of 100 = 15. Bond WHT of 25 must be capped at 15 even though dividend cap (15)
     # is unused. Net 998 = 0 (dividend WHT) + 15 (bond WHT capped) = 15.
     assert abs(result.e1kv_fields["998"] - 15.0) < 0.01, f"Bond WHT capped at 15 per type, got {result.e1kv_fields['998']}"

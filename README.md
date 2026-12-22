@@ -1,8 +1,9 @@
 # Austrian KESt Tax Engine
 
-Web dashboard that ingests brokerage statement data, calculates Austrian capital gains tax
-(**KESt** — 27.5% securities basket, 25% bank-deposit basket), and maps results to **E1kv**
-form *Kennzahlen* using the codes from the official BMF E1kv 2025 form. Supports **IBKR Flex
+Web dashboard that ingests brokerage statement data, calculates Austrian tax on capital
+income (27.5% securities, 25% bank interest, personal tariff for options), and maps results to
+**E1kv** form *Kennzahlen* using the codes from the official BMF E1kv 2025 form. Includes an
+**E1kv simulator**, a **year-end planner** and **ETF taxation** from OeKB figures. Supports **IBKR Flex
 Query XML** today; adding a new broker is one file + two registry lines.
 
 > ⚠️ **Calculation aid only — not tax advice.** Per §39 Abs 1 EStG all foreign-broker capital
@@ -72,11 +73,22 @@ data, no upload required.
 
 ### Using your own statement
 
-In IBKR: **Reports → Flex Queries**, create a query that includes **Trades** and **Cash
-Transactions**, run it, and download the **XML**. Upload it via *Choose file…*; the **✕** next
+In IBKR: **Reports → Flex Queries**, create a query with these sections and all their fields,
+run it, and download the **XML**. Set the date format to `yyyyMMdd`.
+
+| Section | Needed for |
+|---|---|
+| Account Information | the account's base currency |
+| Trades (level: Execution) | gains; *Sub Category* tells ETFs from shares, *Notes/Codes* marks exercised options, *Underlying Symbol* links them to shares |
+| Cash Transactions (level: Detail) | dividends, interest, withholding tax |
+| Corporate Actions | splits |
+| Open Positions | checking holdings, year-end planner |
+
+Upload it via *Choose file…*; the **✕** next
 to the file, or **Clear** in the input card, resets everything. Export **one Flex Query per
 calendar year** — §27a EStG forbids cross-year loss offsets for private investors, and the
-engine rejects multi-year statements (HTTP 422).
+engine rejects multi-year statements (HTTP 422). Shares bought in an earlier year need that
+year's file too: add it under *Earlier years*. It only supplies what you paid.
 
 ---
 
@@ -85,6 +97,7 @@ engine rejects multi-year statements (HTTP 422).
 | Task | Command |
 |---|---|
 | Engine smoke test (no server) | `python smoke_test.py` |
+| Accuracy tests (offline, about 3 seconds) | `python accuracy_test.py` |
 | Frontend type-check + production build | `npm run build --prefix frontend` |
 | Frontend preview of the build | `npm run preview --prefix frontend` |
 
@@ -95,8 +108,11 @@ engine rejects multi-year statements (HTTP 422).
 | Method | Route | Purpose |
 |---|---|---|
 | `GET`  | `/api/brokers` | List brokers `[{name, hasSample}]` from the registry |
-| `POST` | `/api/parse` | Multipart `broker` + `file` **or** `use_sample`. Caches `ParsedData` by content hash; returns `{parseKey, years, counts, altbestandCandidates}`. **422** on a multi-year statement |
-| `POST` | `/api/calculate` | JSON `{parseKey, includeFees, excludedIsins, altbestandQuantities}` → full serialized `TaxResult` (incl. `performance` and `tax_timeline` blocks) + `calcKey` |
+| `POST` | `/api/parse` | Multipart `broker` + `file` **or** `use_sample`, optional `history` files (one per earlier year). Returns `{parseKey, years, history, splits, fundIsins, …}`. **422** on a multi-year statement |
+| `POST` | `/api/calculate` | JSON with `parseKey`, `historyKeys` and the person's answers (profile, fund reports, confirmed splits, opening positions, …) → serialized `TaxResult` + `calcKey` |
+| `POST` | `/api/plan` | As above plus `sales` → tax before and after the planned sales |
+| `GET`  | `/api/e1kv-form` | Form layout and supported tax years |
+| `POST` | `/api/simulate` | `{fields, year, profile}` → tax on a filled-in E1kv |
 | `GET`  | `/api/export/{kind}?calcKey=` | `kind ∈ {e1kv, audit, manual}` → streamed `text/csv` |
 
 A two-step in-memory cache mirrors the engine's old session caching: parse is keyed by the
@@ -111,23 +127,27 @@ Altbestand selection recalculates without re-parsing.
 |---|---|---|
 | `994` | Foreign stock/ETF/bond realized **gains** (Substanzgewinne) | 27.5% |
 | `892` | Foreign stock/ETF/bond realized **losses** (§27 Abs 3) | 27.5% |
-| `857` | Non-securitised **derivatives** w/o freiwilliger Steuerabzug — gains AND losses, signed net (§27a Abs. 2) | **General tariff** (27.5% est.) |
+| `857` | Non-securitised **derivatives** w/o freiwilliger Steuerabzug — gains AND losses, signed net (§27a Abs. 2) | **General tariff** |
 | `863` | Foreign **dividends** + **bond coupon interest** (§27 Abs. 2) | 27.5% |
+| `898` / `937` | ETF **distributions** / **deemed distributions** (§186 InvFG) | 27.5% |
 | `861` | Foreign **bank deposit interest** | **25%** |
-| `998` | Creditable foreign WHT (27.5% basket), capped at 15% **per income type** per DBA | — |
+| `998` | Creditable foreign WHT (27.5% basket), capped at the **treaty rate per payer** | — |
 | `901` | Creditable foreign WHT (25% basket) | — |
 
-- **Two baskets, no cross-netting:** 27.5% securities vs 25% bank interest. Within a basket,
-  gains net against losses in the same calendar year; no carry-forward for private investors.
-- **WHT credit cap** is applied per income type (dividends and bond interest each get their own
-  15% headroom); non-creditable excess is surfaced as `excess_wht` to reclaim from the source
-  country.
-- **Fees** default to non-deductible (Austrian §20 Abs. 2 EStG); a toggle includes them
-  (business / non-Austrian accounts). The actual fee is always shown in the audit trail.
+- **Three pots, no cross-netting:** 27.5% securities, 25% bank interest, tariff for options.
+  Losses offset gains of the same pot and year only.
+- **Options** are priced at your marginal rate once you enter your other income, including the
+  EUR 730 allowance for employees. Exercised options move their premium into the shares.
+- **WHT credit** is capped per payer at the treaty rate and shrinks when losses consume the
+  income. The rest is shown as reclaimable abroad or lost.
+- **Fees** on shares are not deductible (§20 Abs. 2 EStG); a toggle includes them for business
+  accounts. Option commissions are always deducted.
+- **Filing checks** list everything that still stands between the figures and a filed return.
 - **Pre-2011 Altbestand** (§124b Z 185 EStG) is exempt — mark ISINs (and optional per-ISIN
   quantities) in the dashboard; SELLs deplete the exempt pool first.
-- **ETFs/Funds**, **Payment-in-Lieu**, **securitised derivatives** (WAR/IOPT), and **corporate
-  actions** are routed to manual-review queues, not auto-calculated.
+- **ETFs** need the yearly OeKB figures, entered under *ETFs & Funds*. **Splits** apply after you
+  confirm them. **Mutual funds, futures, bonds, warrants and currency trades** go to the manual
+  queue. **Currency gains on foreign cash** are not calculated; the checks say so.
 - **FX:** ECB reference rate for the trade date → nearest prior business day → IBKR
   `fxRateToBase` → `1.0` fallback. Never crashes; every value carries an FX-source audit record.
 
@@ -137,17 +157,19 @@ Full legal rationale and Kennzahl notes live in [`CLAUDE.md`](CLAUDE.md).
 
 ## Frontend views
 
-- **Executive Summary** — six StatCards (KZ 994 / 857 / 892 / 863 / 998 + KeSt Due), status
-  pills (baskets, fee mode), E1kv mapping table, Category P/L chart, WHT/interest/Altbestand
-  notices, a KeSt calculation breakdown, the manual ETF/Fund queue, and an E1kv CSV download.
-- **Detailed Audit Trail** — the per-line transaction audit plus the manual ETF/Fund, Payment-
-  in-Lieu, and corporate-actions queues, each with CSV export where applicable.
-- **Performance** — realized STK/OPT trades only: P/L / fees / estimated KeSt / effective-rate
-  StatCards, a cumulative P/L timeline, a monthly gains/fees/tax breakdown, and top holdings.
+- **Executive Summary** — total tax, filing checks, the Kennzahlen with a copy button in
+  FinanzOnline format, and the calculation.
+- **E1kv Simulator** — the form's own layout: type amounts into the Kennzahlen and see the tax.
+  Works without a statement, or fills itself from one.
+- **Year-end Planner** — tax effect of selling each holding, and of any combination of sales.
+- **ETFs & Funds** — OeKB figures per fund, or the flat rate for non-reporting funds.
+- **Detailed Audit Trail** — every line with rate, source, cost basis and Kennzahl, plus the
+  manual, lending, corporate-action and earlier-year queues.
+- **Performance** — realized STK/OPT trades: result, fees, tax and top holdings.
 - **Tax Pot** — a running KeSt set-aside tracker. Walks **every taxable event** (stock/option
   realizations, dividends, bond/bank interest, WHT credits) in date order and recomputes the full
-  §27a liability after each, so the pot reflects within-basket gain/loss netting and per-type WHT
-  credits as they accrue — the final pot equals the headline `tax_due`. Shows the running pot,
+  §27a liability after each, so the pot reflects within-basket gain/loss netting and WHT
+  credits as they accrue — the final pot equals the total due. Options run in a second line. Shows the running pot,
   each event's tax **delta** (negative when a loss offsets prior gains and the pot shrinks), and a
   **To Taxable Again** figure: when accumulated losses drive a basket negative, the amount future
   trades must earn back before any new tax is owed. Hero StatCards + a pot-over-time chart + an
@@ -175,7 +197,8 @@ The tax engine, backend, and UI require zero changes — the UI populates the br
 ```
 models.py            ParsedData / TaxResult / column constants
 parsers/             broker parsers + BROKER_REGISTRY (ibkr_flex.py)
-tax_engine.py        TaxAggregator + E1kv mapping (broker-agnostic)
+tax_engine.py        TaxAggregator, E1kv mapping, filing checks, simulator (broker-agnostic)
+tax_tables.py        income-tax tariff per year, exemptions, treaty rates
 currency_provider.py ECB EUR conversion + cache
 backend/
   main.py            FastAPI endpoints + two-step cache
@@ -183,7 +206,9 @@ backend/
 frontend/
   src/theme/         tokens.css, ThemeProvider, onAccent, chartTheme
   src/components/    AppShell (+LogoBadge/ThemePopover/SegmentedControl), primitives, Chart, icons
-  src/views/         Controls, ExecutiveSummary, AuditTrail, Performance, TaxPot
-  src/api/client.ts  typed fetch wrapper
+  src/views/         Controls, Adjustments, ExecutiveSummary, Simulator, Planner, Funds,
+                     AuditTrail, Performance, TaxPot
+  src/api/           client.ts (typed fetch wrapper), amounts.ts (number input)
 smoke_test.py        engine verification
+accuracy_test.py     hand-calculated cases + random years against a second implementation
 ```

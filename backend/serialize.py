@@ -2,8 +2,8 @@
 
 This is the single place pandas leaves the building — the React frontend never sees a
 DataFrame. No tax logic here: we only reshape what tax_engine already computed. The one
-derived block is `performance`, a 1:1 port of app.py `_perf_data` so the browser receives
-plain numbers and the engine stays the single source of P/L truth.
+derived block is `performance`; its tax figures are read off the engine's running pot, never
+recomputed from a rate.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def df_columns(df: pd.DataFrame | None) -> list[str]:
     return [str(c) for c in df.columns]
 
 
-def parsed_summary(parsed: ParsedData) -> dict[str, Any]:
+def parsed_summary(parsed: ParsedData, history: list[ParsedData] | None = None) -> dict[str, Any]:
     """Counts + Altbestand candidate ISINs — mirrors app.py `_altbestand_selector` dedup."""
     candidates: list[dict[str, str]] = []
     if not parsed.stocks.empty:
@@ -60,8 +60,18 @@ def parsed_summary(parsed: ParsedData) -> dict[str, Any]:
             isin = str(p["isin"] or "").strip()
             if not isin:
                 continue
-            candidates.append({"label": f"{p['symbol']} — {isin}", "isin": isin})
+            candidates.append({"label": f"{p['symbol']} — {isin}", "isin": isin, "symbol": str(p["symbol"])})
+    funds = parsed.stocks[parsed.stocks["isFund"].astype(bool)] if not parsed.stocks.empty else parsed.stocks
+    splits = [
+        {"symbol": a["symbol"], "isin": a["isin"], "date": str(a["datetime"]), "ratio": float(a["splitRatio"]), "description": a["description"]}
+        for source in [*(history or []), parsed]
+        for a in source.corporate_actions.to_dict("records")
+        if a.get("isin") and float(a.get("splitRatio") or 0.0) > 0
+    ]
     return {
+        "splits": splits,
+        "fundIsins": sorted({str(i) for i in funds["isin"] if i}),
+        "hasLending": not parsed.pil_payments.empty,
         "counts": {
             "stocks": int(len(parsed.stocks)),
             "options": int(len(parsed.options)),
@@ -71,8 +81,19 @@ def parsed_summary(parsed: ParsedData) -> dict[str, Any]:
     }
 
 
+def _trade_tax_by_month(result: TaxResult) -> dict[str, float]:
+    """Tax effect of STK/OPT events per month: movement of both engine pots."""
+    timeline = result.tax_timeline
+    if timeline.empty:
+        return {}
+    moved = timeline["tax_delta"] + timeline["tariff_pot"].diff().fillna(timeline["tariff_pot"])
+    trades = timeline["category"].isin(["STK", "OPT"])
+    months = timeline["date"].str[:4] + "-" + timeline["date"].str[4:6]
+    return moved[trades].groupby(months[trades]).sum().to_dict()
+
+
 def _performance(result: TaxResult) -> dict[str, Any]:
-    """1:1 port of app.py `_perf_data` — STK/OPT realized trades only, no PRE-2011 EXEMPT."""
+    """STK/OPT realized trades only, no PRE-2011 EXEMPT."""
     audit = result.audit
     if audit.empty:
         return {"trades": [], "monthly": [], "holdings": [], "summary": _perf_summary_empty()}
@@ -89,6 +110,8 @@ def _performance(result: TaxResult) -> dict[str, Any]:
     if trades.empty:
         return {"trades": [], "monthly": [], "holdings": [], "summary": _perf_summary_empty()}
 
+    # Fees of every trade, opening legs included; realized rows alone would show half of them.
+    fees_by_month = audit.groupby(audit["_date"].dt.to_period("M").astype(str))["commission_eur"].sum()
     trades["cumulative_pnl"] = trades["realized_pnl_eur"].cumsum()
     trades["month"] = trades["_date"].dt.to_period("M").astype(str)
     trades["date_iso"] = trades["_date"].dt.strftime("%Y-%m-%d")
@@ -105,17 +128,19 @@ def _performance(result: TaxResult) -> dict[str, Any]:
         for r in trades.to_dict("records")
     ]
 
+    tax_by_month = _trade_tax_by_month(result)
     monthly_rows = []
-    for month, grp in trades.groupby("month"):
+    for month in sorted(set(trades["month"]) | set(fees_by_month.index)):
+        grp = trades[trades["month"] == month]
         gains = float(grp.loc[grp["realized_pnl_eur"] > 0, "realized_pnl_eur"].sum())
         losses = float(grp.loc[grp["realized_pnl_eur"] < 0, "realized_pnl_eur"].sum())
-        fees = float(grp["commission_eur"].sum())
+        fees = float(fees_by_month.get(month, 0.0))
         monthly_rows.append({
             "month": str(month),
             "gains": gains,
             "losses": abs(losses),
             "fees": fees,
-            "est_tax": gains * 0.275,
+            "est_tax": round(tax_by_month.get(str(month), 0.0), 2),
         })
 
     holdings = (
@@ -139,9 +164,9 @@ def _performance(result: TaxResult) -> dict[str, Any]:
     ]
 
     total_pnl = float(trades["realized_pnl_eur"].sum())
-    total_fees = float(trades["commission_eur"].sum())
+    total_fees = float(audit["commission_eur"].sum())
     gross_gains = float(trades.loc[trades["realized_pnl_eur"] > 0, "realized_pnl_eur"].sum())
-    est_tax = gross_gains * 0.275
+    est_tax = round(sum(tax_by_month.values()), 2)
     effective_rate = (total_fees + est_tax) / gross_gains if gross_gains > 0 else 0.0
 
     return {
@@ -159,6 +184,19 @@ def _performance(result: TaxResult) -> dict[str, Any]:
 
 def _perf_summary_empty() -> dict[str, float]:
     return {"total_pnl": 0.0, "total_fees": 0.0, "est_tax": 0.0, "effective_rate": 0.0}
+
+
+def plan_to_json(result: TaxResult) -> dict[str, Any]:
+    fields = result.e1kv_fields
+    return {
+        "tax_due": result.tax_due,
+        "total_due": result.total_due,
+        "gains": fields["994"],
+        "losses": fields["892"],
+        "credit": fields["998"],
+        "unused_loss": result.unused_loss,
+        "missing_basis": bool(result.missing_basis),
+    }
 
 
 def result_to_json(result: TaxResult) -> dict[str, Any]:
@@ -189,6 +227,22 @@ def result_to_json(result: TaxResult) -> dict[str, Any]:
         "excess_wht": float(result.excess_wht),
         "foreign_tax_credit_27": float(result.foreign_tax_credit_27),
         "foreign_tax_credit_25": float(result.foreign_tax_credit_25),
+        "fund_distribution_total": float(result.fund_distribution_total),
+        "fund_deemed_total": float(result.fund_deemed_total),
+        "tariff_income": float(result.tariff_income),
+        "tariff_tax": result.tariff_tax,
+        "total_due": float(result.total_due),
+        "wht_above_cap": float(result.wht_above_cap),
+        "wht_lost_to_offset": float(result.wht_lost_to_offset),
+        "non_deductible_total": float(result.non_deductible_total),
+        "unused_loss": float(result.unused_loss),
+        "below_threshold": bool(result.below_threshold),
+        "regular_option": result.regular_option,
+        "checks": result.checks,
+        "positions": df_to_records(result.positions),
+        "missing_basis": result.missing_basis,
+        "prior_year_adjustments": df_to_records(result.prior_year_adjustments),
+        "prior_year_columns": df_columns(result.prior_year_adjustments),
         "excluded_isins": list(result.excluded_isins),
         "tax_year": result.tax_year,
         "performance": _performance(result),

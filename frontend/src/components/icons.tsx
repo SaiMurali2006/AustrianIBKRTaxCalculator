@@ -36,6 +36,21 @@ export const IconUpload = (p: IconProps) => (
 export const IconPot = (p: IconProps) => (
   <Base {...p}><path d="M2.5 6.5h11M4 6.5l1 7a1 1 0 0 0 1 .9h4a1 1 0 0 0 1-.9l1-7M8 8.5v3M6.5 10h3" /></Base>
 );
+export const IconForm = (p: IconProps) => (
+  <Base {...p}><path d="M3 2h10v12H3zM5.5 5h5M5.5 8h2M9.5 8h1M5.5 11h2M9.5 11h1" /></Base>
+);
+export const IconPlan = (p: IconProps) => (
+  <Base {...p}><path d="M2.5 3.5h11v10h-11zM2.5 6.5h11M5.5 2v3M10.5 2v3M6 10l1.5 1.5L10.5 9" /></Base>
+);
+export const IconFund = (p: IconProps) => (
+  <Base {...p}><path d="M8 2a6 6 0 1 0 6 6H8zM10.5 2.5a6 6 0 0 1 3 3h-3z" /></Base>
+);
+export const IconCopy = (p: IconProps) => (
+  <Base {...p}><path d="M6 6h7v7H6zM3 10V3h7" /></Base>
+);
+export const IconCheck = (p: IconProps) => (
+  <Base {...p}><path d="M3 8.5l3.5 3.5L13 5" /></Base>
+);
 export const IconClose = (p: IconProps) => (
   <Base {...p}><path d="M4 4l8 8M12 4l-8 8" /></Base>
 );
